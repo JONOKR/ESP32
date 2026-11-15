@@ -129,7 +129,10 @@
  *   - GND: written straight to its serial link (USB to the GCS). Never put on air.
  *   - AIR / beacon: sent over ESP-NOW, ALWAYS broadcast whatever ESPNOW_UNICAST says, in its
  *     own ESP-NOW packet (never aggregated with RADIO_STATUS - a longer frame has a higher
- *     error rate and would bias that instrument). The GND forwards it to the GCS unchanged,
+ *     error rate and would bias that instrument). NOTE that the duplicate-source table took the
+ *     report itself from ~78 to ~125 bytes on air, so the report is now likelier to be the frame
+ *     that gets lost at range: read a missing 2 s report as the link being bad, not as the unit
+ *     being gone, and take counters as deltas across whatever reports do arrive. The GND forwards it to the GCS unchanged,
  *     exactly like the AIR's RADIO_STATUS.
  * ============================================================================================
  */

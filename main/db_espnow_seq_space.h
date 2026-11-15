@@ -279,6 +279,16 @@ db_espnow_seq_rx_result_t db_espnow_seq_rx_update_peer(db_espnow_seq_rx_t *space
  * a retry can only ever repeat the CURRENT last_seq - the same number again, never an ascending
  * sequence of older ones.
  *
+ * WHERE THE OLD COST STILL APPLIES. The run has to be CONSECUTIVE, so a restart inside the
+ * window on a link that is losing frames may never build one: a sender restarting at 0 whose
+ * frames arrive 1, 3, 6, 7 restarts the run at every gap, and the space only recovers when the
+ * new numbering passes `last_seq` - the pre-2026-11-15 cost of up to 32 frames, once. That is
+ * accepted deliberately. The alternative predicate, "any duplicate above the previous one",
+ * would fix it and introduce something worse: in mode 1 at range, independent retry duplicates
+ * of DIFFERENT frames arrive scattered and ascending, so three of them in a row would rewind a
+ * healthy space, corrupt its loss arithmetic and forward a duplicate - the very defect this
+ * file exists to stop. A rare reboot costing a few more frames is the better side to err on.
+ *
  * @param rx Space state
  * @param seq Sequence number just received in this space
  * @param lost_total Loss total to update (shared between spaces by the caller); untouched for a
