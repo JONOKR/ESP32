@@ -121,6 +121,8 @@ void db_espnow_seq_rx_reset(db_espnow_seq_rx_t *rx) {
     }
     rx->initialised = false;
     rx->last_seq = 0;
+    rx->dup_run = 0;
+    rx->last_dup_seq = 0;
 }
 
 /**
@@ -157,13 +159,26 @@ db_espnow_seq_rx_result_t db_espnow_seq_rx_accept(db_espnow_seq_rx_t *rx, const 
         return DB_ESPNOW_SEQ_RX_FIRST;
     }
     if (rx->initialised && seq <= rx->last_seq && (rx->last_seq - seq) <= DB_ESPNOW_SEQ_DUP_WINDOW) {
-        /* Already delivered (seq == last_seq is the measured MAC-retry case) or a reorder inside
-         * the window. Return WITHOUT touching rx->last_seq or *lost_total: a duplicate is not a
-         * loss, and letting it clear the total or rewind last_seq - which the backward branch of
-         * db_espnow_seq_rx_update() does - would corrupt the loss arithmetic of the real packets
-         * around it. Anything further below the window falls through as a sender restart. */
-        return DB_ESPNOW_SEQ_RX_DUPLICATE;
+        /* Duplicate candidate: extend the ascending run if this is exactly one above the previous
+         * duplicate, else start a new run. A same-number retry storm never ascends. */
+        if (rx->dup_run > 0U && seq == rx->last_dup_seq + 1U) {
+            rx->dup_run++;
+        } else {
+            rx->dup_run = 1U;
+        }
+        rx->last_dup_seq = seq;
+        if (rx->dup_run < DB_ESPNOW_SEQ_RESTART_RUN) {
+            /* Already delivered (seq == last_seq is the measured MAC-retry case) or a reorder
+             * inside the window. Return WITHOUT touching rx->last_seq or *lost_total: a duplicate
+             * is not a loss, and letting it clear the total or rewind last_seq would corrupt the
+             * loss arithmetic of the real packets around it. */
+            return DB_ESPNOW_SEQ_RX_DUPLICATE;
+        }
+        /* An ascending run of duplicates is a sender that restarted inside the window: forget the
+         * run and fall through to resynchronise via update()'s backward branch. */
     }
+    rx->dup_run = 0U;
+    rx->last_dup_seq = 0U;
     return db_espnow_seq_rx_update(rx, seq, lost_total);
 }
 

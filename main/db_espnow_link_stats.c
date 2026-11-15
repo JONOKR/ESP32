@@ -43,6 +43,8 @@ void db_link_stats_snapshot(const db_link_stats_counters_t *src, db_link_stats_c
     if (src == NULL || dst == NULL) {
         return;
     }
+    /* Clear first so the struct's padding bytes are deterministic (zero) in the snapshot. */
+    memset(dst, 0, sizeof(*dst));
     dst->sent_broadcast = db_link_stats_load(&src->sent_broadcast);
     dst->sent_addressed = db_link_stats_load(&src->sent_addressed);
     dst->addressed_delivered = db_link_stats_load(&src->addressed_delivered);
@@ -56,6 +58,58 @@ void db_link_stats_snapshot(const db_link_stats_counters_t *src, db_link_stats_c
     dst->send_cb_timeout = db_link_stats_load(&src->send_cb_timeout);
     dst->send_cb_late = db_link_stats_load(&src->send_cb_late);
     dst->drop_duplicate = db_link_stats_load(&src->drop_duplicate);
+    dst->dup_source_count = __atomic_load_n(&src->dup_source_count, __ATOMIC_RELAXED);
+    for (uint8_t i = 0; i < DB_LINK_STATS_DUP_SOURCES; i++) {
+        /* Acquire pairs with the release fence in db_link_stats_record_duplicate(): a non-zero
+         * count means the MAC bytes written before it are visible, so copy the MAC after it. */
+        const uint32_t n = __atomic_load_n(&src->dup_sources[i].duplicates, __ATOMIC_ACQUIRE);
+        if (n == 0U) {
+            memset(dst->dup_sources[i].mac, 0, DB_ESPNOW_MAC_ADDR_LEN);
+        } else {
+            memcpy(dst->dup_sources[i].mac, src->dup_sources[i].mac, DB_ESPNOW_MAC_ADDR_LEN);
+        }
+        dst->dup_sources[i].duplicates = n;
+    }
+}
+
+/**
+ * See db_espnow_link_stats.h.
+ *
+ * @param counters Counters to update
+ * @param src_mac Source MAC of the dropped duplicate
+ */
+void db_link_stats_record_duplicate(db_link_stats_counters_t *counters, const uint8_t *src_mac) {
+    if (counters == NULL) {
+        return;
+    }
+    db_link_stats_inc(&counters->drop_duplicate);
+    if (src_mac == NULL) {
+        return;
+    }
+    for (uint8_t i = 0; i < DB_LINK_STATS_DUP_SOURCES; i++) {
+        db_link_stats_dup_entry_t *e = &counters->dup_sources[i];
+        const uint32_t n = __atomic_load_n(&e->duplicates, __ATOMIC_ACQUIRE);
+        if (n != 0U && memcmp(e->mac, src_mac, DB_ESPNOW_MAC_ADDR_LEN) == 0) {
+            __atomic_store_n(&e->duplicates, n + 1U, __ATOMIC_RELEASE);   // single writer: no RMW race
+            return;
+        }
+    }
+    const uint8_t seen = __atomic_load_n(&counters->dup_source_count, __ATOMIC_RELAXED);
+    if (seen < UINT8_MAX) {
+        __atomic_store_n(&counters->dup_source_count, (uint8_t) (seen + 1U), __ATOMIC_RELAXED);
+    }
+    for (uint8_t i = 0; i < DB_LINK_STATS_DUP_SOURCES; i++) {
+        db_link_stats_dup_entry_t *e = &counters->dup_sources[i];
+        if (__atomic_load_n(&e->duplicates, __ATOMIC_RELAXED) == 0U) {
+            /* Claim: the MAC first, a release fence, then the count that makes the slot visible. A
+             * reader that sees count != 0 (acquire) therefore always sees the whole MAC. */
+            memcpy(e->mac, src_mac, DB_ESPNOW_MAC_ADDR_LEN);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            __atomic_store_n(&e->duplicates, 1U, __ATOMIC_RELAXED);
+            return;
+        }
+    }
+    /* Table full: only dup_source_count rose, above. */
 }
 
 /**
@@ -114,6 +168,13 @@ size_t db_link_stats_pack(const db_link_stats_report_t *report, uint8_t *out, si
     db_link_stats_put_u32(&out[54], c->send_cb_timeout);
     db_link_stats_put_u32(&out[58], c->send_cb_late);
     db_link_stats_put_u32(&out[62], c->drop_duplicate);
+    out[DB_LINK_STATS_DUP_OFFSET] = c->dup_source_count;
+    out[DB_LINK_STATS_DUP_OFFSET + 1U] = DB_LINK_STATS_DUP_SOURCES;
+    for (uint8_t i = 0; i < DB_LINK_STATS_DUP_SOURCES; i++) {
+        uint8_t *e = &out[DB_LINK_STATS_DUP_OFFSET + 2U + (size_t) i * DB_LINK_STATS_DUP_ENTRY_LEN];
+        memcpy(e, c->dup_sources[i].mac, DB_ESPNOW_MAC_ADDR_LEN);
+        db_link_stats_put_u32(&e[6], c->dup_sources[i].duplicates);
+    }
     return DB_LINK_STATS_LEN;
 }
 
@@ -150,6 +211,26 @@ bool db_link_stats_unpack(const uint8_t *in, size_t in_len, db_link_stats_report
     /* Appended field: a report from a unit on firmware older than 2026-11-15 stops at 62 bytes,
      * and the append-only rule says a missing field reads as zero rather than rejecting the
      * report. Written explicitly because the caller does not have to clear the struct. */
-    c->drop_duplicate = (in_len >= DB_LINK_STATS_LEN) ? db_link_stats_get_u32(&in[62]) : 0U;
+    c->drop_duplicate = (in_len >= DB_LINK_STATS_DUP_OFFSET) ? db_link_stats_get_u32(&in[62]) : 0U;
+    /* Duplicate-source table: absent (empty) below 68 bytes; otherwise read the slot count from
+     * the record and clamp it to both our table size and the whole entries actually present. */
+    c->dup_source_count = 0U;
+    memset(c->dup_sources, 0, sizeof(c->dup_sources));
+    if (in_len >= DB_LINK_STATS_DUP_OFFSET + 2U) {
+        c->dup_source_count = in[DB_LINK_STATS_DUP_OFFSET];
+        size_t slots = in[DB_LINK_STATS_DUP_OFFSET + 1U];
+        const size_t present = (in_len - (DB_LINK_STATS_DUP_OFFSET + 2U)) / DB_LINK_STATS_DUP_ENTRY_LEN;
+        if (slots > present) {
+            slots = present;
+        }
+        if (slots > DB_LINK_STATS_DUP_SOURCES) {
+            slots = DB_LINK_STATS_DUP_SOURCES;
+        }
+        for (size_t i = 0; i < slots; i++) {
+            const uint8_t *e = &in[DB_LINK_STATS_DUP_OFFSET + 2U + i * DB_LINK_STATS_DUP_ENTRY_LEN];
+            memcpy(c->dup_sources[i].mac, e, DB_ESPNOW_MAC_ADDR_LEN);
+            c->dup_sources[i].duplicates = db_link_stats_get_u32(&e[6]);
+        }
+    }
     return true;
 }

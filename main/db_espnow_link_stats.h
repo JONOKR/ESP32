@@ -42,8 +42,8 @@
  * ============================================================================================
  * Carrier: MAVLink v2 TUNNEL (msg id 385), payload_type = 0xDB03
  *          (DB_ESPNOW_TUNNEL_LINK_STATS), target_system = 0, target_component = 0,
- *          payload_length = 66 (62 before drop_duplicate was appended on 2026-11-15; still
- *          version 1, and a reader must accept any payload_length >= 62 and treat the bytes it
+ *          payload_length = 108 (62 before drop_duplicate, 66 before the duplicate-source table, both
+ *          appended on 2026-11-15; still version 1, and a reader must accept any payload_length >= 62 and treat the bytes it
  *          did not get as zero). MAVLink header sysid = the unit's MAVLink
  *          system id (db_get_mav_sys_id(), may be 0 before it has learnt one), compid = 68
  *          (MAV_COMP_ID_TELEMETRY_RADIO). Do NOT identify the unit by sysid - several AIR units
@@ -91,6 +91,24 @@
  *                                         non-zero value in mode 1 is the duplicate-delivery
  *                                         defect being contained. A reader that gets
  *                                         payload_length 62 from an older unit reads it as 0.
+ *   66   1   u8      dup_source_count     APPENDED 2026-11-15. Distinct source MACs that have produced
+ *                                         at least one dropped duplicate since boot. MAY EXCEED
+ *                                         dup_source_slots: it keeps counting after the table is
+ *                                         full, so a reader can tell 4 sources from 4 shown with more
+ *                                         existing. Saturates at 255. 0 from an older unit.
+ *   67   1   u8      dup_source_slots     number of table entries that follow. This firmware emits 4
+ *                                         (DB_LINK_STATS_DUP_SOURCES). A reader MUST read this byte
+ *                                         rather than assume 4, and MUST clamp to the bytes actually
+ *                                         present, so the table can grow without a version bump.
+ *   68  10*N entry[N] dup_sources        N = dup_source_slots, 10 bytes each, in slot order:
+ *                         +0  6  u8[6]   mac         source MAC that delivered the duplicates;
+ *                                                    all-zero = slot never claimed, a reader skips it
+ *                         +6  4  u32     duplicates  duplicates dropped from that source since boot,
+ *                                                    free-running, wraps mod 2^32
+ *                                         Slots are first-come-first-served and never evicted. The
+ *                                         sum of the table's counts is <= drop_duplicate (equal while
+ *                                         no more than dup_source_slots distinct sources have ever
+ *                                         produced one). A record shorter than 68 bytes has no table.
  *
  * Every counter is free-running since boot and wraps modulo 2^32 - read them as deltas with
  * unsigned 32-bit arithmetic. Each sent packet ends in exactly one of: delivered, failed,
@@ -131,13 +149,25 @@
  * reader must accept this length and every greater one - that is the append-only rule, and it is
  * what lets a unit on older firmware keep reporting to a newer ground station. */
 #define DB_LINK_STATS_V1_LEN 62U
-/** Length in bytes of the report THIS firmware emits (V1 fields + drop_duplicate). */
-#define DB_LINK_STATS_LEN 66U
+/** Offset of dup_source_count; a record shorter than DB_LINK_STATS_DUP_OFFSET + 2 has no table. */
+#define DB_LINK_STATS_DUP_OFFSET 66U
+/** Bytes per duplicate-source table entry on the wire (6 MAC + 4 count). */
+#define DB_LINK_STATS_DUP_ENTRY_LEN 10U
+/** Slots in the duplicate-source table this firmware keeps and emits. */
+#define DB_LINK_STATS_DUP_SOURCES 4U
+/** Length in bytes of the report THIS firmware emits (V1 fields + drop_duplicate + table) = 108. */
+#define DB_LINK_STATS_LEN (DB_LINK_STATS_DUP_OFFSET + 2U + DB_LINK_STATS_DUP_SOURCES * DB_LINK_STATS_DUP_ENTRY_LEN)
 
 /** Values of the report's role byte. GND/AIR match DB_ESPNOW_ORIGIN_GND/_AIR on purpose. */
 #define DB_LINK_STATS_ROLE_GND         0U
 #define DB_LINK_STATS_ROLE_AIR         1U
 #define DB_LINK_STATS_ROLE_AIR_BEACON  2U
+
+/** One duplicate-source table slot. A zero `duplicates` means unclaimed. See db_link_stats_record_duplicate(). */
+typedef struct {
+    uint8_t mac[DB_ESPNOW_MAC_ADDR_LEN];
+    uint32_t duplicates;
+} db_link_stats_dup_entry_t;
 
 /**
  * Free-running counters, one instance per unit (db_link_stats). Written from three tasks - the
@@ -158,6 +188,8 @@ typedef struct {
     uint32_t send_cb_timeout;
     uint32_t send_cb_late;
     uint32_t drop_duplicate;
+    uint8_t dup_source_count;                                           // distinct sources seen (may exceed table)
+    db_link_stats_dup_entry_t dup_sources[DB_LINK_STATS_DUP_SOURCES];   // per-source duplicate counts
 } db_link_stats_counters_t;
 
 /** Everything a report carries: who is reporting, under which settings, and the counters. */
@@ -190,6 +222,25 @@ static inline void db_link_stats_inc(uint32_t *counter) {
 }
 
 /**
+ * Record one dropped duplicate against the peer that delivered it, and count it in drop_duplicate.
+ *
+ * Slot policy: first-come-first-served, NO eviction. A known source increments its slot; an
+ * unknown source claims the first free slot (count 1) and raises dup_source_count; with the table
+ * full only dup_source_count rises (saturating at 255), so a reader sees the table is incomplete.
+ * The sum of the slots is therefore <= drop_duplicate.
+ *
+ * Threading: call from ONE task (the ESP-NOW task, the only caller of
+ * db_espnow_process_rcv_data()); the 2 s report timer reads concurrently via
+ * db_link_stats_snapshot(). A claimed slot's MAC bytes are written first, then a release fence,
+ * then the count that makes the slot visible; the reader loads the count with acquire before
+ * copying the MAC - so a report can never show a half-written MAC.
+ *
+ * @param counters Counters to update (normally &db_link_stats)
+ * @param src_mac Source MAC (6 bytes) of the packet dropped as a duplicate; NULL counts only drop_duplicate
+ */
+void db_link_stats_record_duplicate(db_link_stats_counters_t *counters, const uint8_t *src_mac);
+
+/**
  * Copy every counter with a single atomic load each, so a report never contains a torn value.
  * The counters are not mutually consistent at one instant (another task may bump one between
  * two loads); that skew is at most a packet or two and irrelevant at the reporting rate.
@@ -209,7 +260,7 @@ void db_link_stats_snapshot(const db_link_stats_counters_t *src, db_link_stats_c
  * @param report Report to serialise
  * @param out Output buffer
  * @param out_len Size of the output buffer
- * @return Number of bytes written (DB_LINK_STATS_LEN), or 0 if out is too small or an
+ * @return Number of bytes written (DB_LINK_STATS_LEN, 108), or 0 if out is too small or an
  *         argument is NULL
  */
 size_t db_link_stats_pack(const db_link_stats_report_t *report, uint8_t *out, size_t out_len);

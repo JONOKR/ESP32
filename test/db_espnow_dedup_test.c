@@ -231,12 +231,12 @@ static void test_far_lower_is_reboot_and_accepted(void) {
 }
 
 /**
- * THE DOCUMENTED EDGE CASE. A sender that restarts while the receiver's last number is still
- * inside the window has its first frames taken for duplicates, until its counter passes that
- * number. Bounded by the window, once, and self-healing - asserted here so the behaviour is
- * pinned rather than discovered in the field.
+ * A sender that restarts while the receiver's last number is still inside the window used to
+ * lose up to 32 real frames. The ascending run of duplicate classifications is now taken as a
+ * restart: the space resynchronises once DB_ESPNOW_SEQ_RESTART_RUN numbers in a row have ascended,
+ * so at most RESTART_RUN - 1 frames are lost.
  */
-static void test_reboot_inside_window_edge_case(void) {
+static void test_reboot_inside_window_resyncs(void) {
     reset_counters();
     db_espnow_seq_rx_t rx = {0};
     uint16_t lost = 0;
@@ -246,32 +246,83 @@ static void test_reboot_inside_window_edge_case(void) {
     assert(rx_packet(&rx, &lost, 4U).forwarded);
     assert(rx_packet(&rx, &lost, 5U).forwarded);
 
-    // the sender reboots and restarts at 0: 0..5 are indistinguishable from repeats, so dropped
-    for (uint32_t seq = 0; seq <= 5U; seq++) {
+    // the sender reboots and restarts at 0: 0 and 1 are dropped, 2 completes the run and resyncs
+    assert(!rx_packet(&rx, &lost, 0U).forwarded);
+    assert(!rx_packet(&rx, &lost, 1U).forwarded);
+    assert(db_link_stats.drop_duplicate == 2U);
+    const rx_outcome_t resync = rx_packet(&rx, &lost, 2U);
+    assert(resync.forwarded && resync.result == DB_ESPNOW_SEQ_RX_BACKWARD);
+    assert(rx.last_seq == 2U && rx.dup_run == 0U);
+    for (uint32_t seq = 3U; seq < 100U; seq++) {
         const rx_outcome_t o = rx_packet(&rx, &lost, seq);
-        assert(!o.forwarded && o.result == DB_ESPNOW_SEQ_RX_DUPLICATE);
+        assert(o.forwarded && o.result == DB_ESPNOW_SEQ_RX_FORWARD);
     }
-    assert(db_link_stats.drop_duplicate == 6U);
+    assert(db_link_stats.drop_duplicate == 2U);       // the loss was bounded at 2 frames
 
-    // and it heals itself the moment the sender's counter passes last_seq - nothing to reset
-    const rx_outcome_t healed = rx_packet(&rx, &lost, 6U);
-    assert(healed.forwarded && healed.result == DB_ESPNOW_SEQ_RX_FORWARD);
-    for (uint32_t seq = 7U; seq < 100U; seq++) {
-        assert(rx_packet(&rx, &lost, seq).forwarded);
-    }
-    assert(db_link_stats.drop_duplicate == 6U);       // the burst is bounded and does not return
-
-    /* The burst can never exceed the window + 1: last_seq is at most DB_ESPNOW_SEQ_DUP_WINDOW
-     * for the case to arise at all, and every number from 0 to last_seq is dropped. */
+    // worst case for the old rule: last_seq == window. Now 2 frames, not 33.
     reset_counters();
     db_espnow_seq_rx_t worst = {0};
     uint16_t worst_lost = 0;
     assert(rx_packet(&worst, &worst_lost, DB_ESPNOW_SEQ_DUP_WINDOW).forwarded);
-    for (uint32_t seq = 0; seq <= DB_ESPNOW_SEQ_DUP_WINDOW; seq++) {
-        assert(!rx_packet(&worst, &worst_lost, seq).forwarded);
+    assert(!rx_packet(&worst, &worst_lost, 0U).forwarded);
+    assert(!rx_packet(&worst, &worst_lost, 1U).forwarded);
+    assert(rx_packet(&worst, &worst_lost, 2U).forwarded);
+    assert(db_link_stats.drop_duplicate == DB_ESPNOW_SEQ_RESTART_RUN - 1U);
+}
+
+/**
+ * A MAC retry storm repeats the SAME number: it never ascends, so it is always a duplicate no
+ * matter how many times it repeats and never triggers a resync.
+ */
+static void test_same_number_repeats_never_resync(void) {
+    reset_counters();
+    db_espnow_seq_rx_t rx = {0};
+    uint16_t lost = 0;
+    assert(rx_packet(&rx, &lost, 500U).forwarded);
+    for (uint32_t i = 0; i < 100U; i++) {
+        const rx_outcome_t o = rx_packet(&rx, &lost, 500U);
+        assert(!o.forwarded && o.result == DB_ESPNOW_SEQ_RX_DUPLICATE);
     }
-    assert(db_link_stats.drop_duplicate == DB_ESPNOW_SEQ_DUP_WINDOW + 1U);
-    assert(rx_packet(&worst, &worst_lost, DB_ESPNOW_SEQ_DUP_WINDOW + 1U).forwarded);
+    assert(db_link_stats.drop_duplicate == 100U);
+    assert(rx.last_seq == 500U && rx.dup_run == 1U);
+    assert(rx_packet(&rx, &lost, 501U).result == DB_ESPNOW_SEQ_RX_FORWARD);
+}
+
+/**
+ * A non-duplicate in the middle of a near-run clears the run, so two ascending duplicates, a real
+ * frame, then two more ascending duplicates do not add up to a restart.
+ */
+static void test_nonduplicate_clears_run(void) {
+    reset_counters();
+    db_espnow_seq_rx_t rx = {0};
+    uint16_t lost = 0;
+    assert(rx_packet(&rx, &lost, 100U).forwarded);
+    assert(!rx_packet(&rx, &lost, 90U).forwarded);
+    assert(!rx_packet(&rx, &lost, 91U).forwarded);      // run == 2, one short of a restart
+    assert(rx.dup_run == 2U);
+    assert(rx_packet(&rx, &lost, 101U).forwarded);      // a real forward frame clears it
+    assert(rx.dup_run == 0U);
+    assert(!rx_packet(&rx, &lost, 92U).forwarded);
+    assert(!rx_packet(&rx, &lost, 93U).forwarded);      // run == 2 again, still no restart
+    assert(rx.last_seq == 101U);
+    // and a non-ascending duplicate restarts the run at 1 rather than extending it
+    assert(!rx_packet(&rx, &lost, 95U).forwarded);
+    assert(rx.dup_run == 1U);
+    assert(db_link_stats.drop_duplicate == 5U);
+}
+
+/**
+ * reset() clears the run state along with the rest of the space.
+ */
+static void test_reset_clears_run_state(void) {
+    db_espnow_seq_rx_t rx = {0};
+    uint16_t lost = 0;
+    assert(db_espnow_seq_rx_accept(&rx, 50U, &lost) == DB_ESPNOW_SEQ_RX_FIRST);
+    assert(db_espnow_seq_rx_accept(&rx, 49U, &lost) == DB_ESPNOW_SEQ_RX_DUPLICATE);
+    assert(db_espnow_seq_rx_accept(&rx, 50U, &lost) == DB_ESPNOW_SEQ_RX_DUPLICATE);
+    assert(rx.dup_run != 0U);
+    db_espnow_seq_rx_reset(&rx);
+    assert(!rx.initialised && rx.last_seq == 0U && rx.dup_run == 0U && rx.last_dup_seq == 0U);
 }
 
 /**
@@ -423,7 +474,10 @@ int main(void) {
     test_exact_repeat_dropped();
     test_older_repeat_within_window_dropped();
     test_far_lower_is_reboot_and_accepted();
-    test_reboot_inside_window_edge_case();
+    test_reboot_inside_window_resyncs();
+    test_same_number_repeats_never_resync();
+    test_nonduplicate_clears_run();
+    test_reset_clears_run_state();
     test_spaces_are_independent();
     test_loss_counting_unchanged_by_duplicates();
     test_counter_increments_once_per_drop();

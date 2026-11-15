@@ -869,7 +869,7 @@ void db_espnow_process_rcv_data(uint8_t *data, uint16_t data_len, uint8_t *src_a
          * floor fields and the GND-MAC learning are local state about a frame that genuinely
          * did arrive, and are kept for exactly that reason. */
         if (!is_new) {
-            db_link_stats_inc(&db_link_stats.drop_duplicate);
+            db_link_stats_record_duplicate(&db_link_stats, src_addr);   // also bumps drop_duplicate
             return;
         }
 

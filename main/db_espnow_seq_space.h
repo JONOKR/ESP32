@@ -122,8 +122,22 @@ uint32_t db_espnow_seq_next(uint32_t seq);
 /** Receiver side: one sequence space being tracked for loss. */
 typedef struct {
     bool initialised;       // false until the first packet of this space is seen
+    uint8_t dup_run;        // length of the current ascending run of duplicate classifications (0 = none)
     uint32_t last_seq;      // last sequence number seen in this space
+    uint32_t last_dup_seq;  // the sequence number of the previous duplicate classification (valid if dup_run > 0)
 } db_espnow_seq_rx_t;
+
+/* How many consecutive duplicate classifications, each exactly one above the previous, make a
+ * SENDER RESTART rather than MAC-layer retries.
+ *
+ * A MAC retry is an isolated repeat: usually seq == last_seq, and a retry storm repeats that SAME
+ * number, which never ascends and so never builds a run. A sender that rebooted restarts at 0 and
+ * counts 0, 1, 2, ... - an ascending run, even while it is still inside DB_ESPNOW_SEQ_DUP_WINDOW
+ * of the receiver's `last_seq`. Three in a row (run reaches this value) is taken as a restart:
+ * the space is resynchronised through db_espnow_seq_rx_update()'s backward branch, so a restart
+ * inside the window costs at most DB_ESPNOW_SEQ_RESTART_RUN - 1 = 2 dropped frames instead of
+ * up to 32. 3 rather than 2 so that a single stray pair of adjacent late numbers cannot trigger it. */
+#define DB_ESPNOW_SEQ_RESTART_RUN 3U
 
 /* Receiver spaces the GND keeps for the units it hears: one per possible entry of
  * db_esp_now_clients_list_t, indexed exactly as update_peer_list() indexes that list.
@@ -156,13 +170,10 @@ typedef enum {
  * duplicate delayed behind up to 32 newer frames, which is what any future pipelining or
  * driver-level reordering could produce.
  *
- * WHY NOT LARGER. The window is the whole cost of the reboot edge case below: a sender that
- * restarts while the receiver's `last_seq` is still inside the window has its first frames
- * taken for duplicates until its counter passes `last_seq`, so the window bounds that burst at
- * 33 frames, once, self-healing. 32 keeps that burst small - a few seconds of the GND's measured
- * 3.5 packets/s - while still giving 32x the depth the measured mechanism needs.
- * Anything below `last_seq - 32` is a restart
- * and is accepted, which is why the rule can never deafen a receiver permanently. */
+ * WHY NOT LARGER. A wide window is more state to be wrong about: anything below
+ * `last_seq - 32` is a restart and is accepted outright, which is why the rule can never deafen
+ * a receiver permanently. A restart INSIDE the window is caught by the ascending-run heuristic
+ * (DB_ESPNOW_SEQ_RESTART_RUN), so the window no longer sets the cost of a reboot. */
 #define DB_ESPNOW_SEQ_DUP_WINDOW 32U
 
 /**
@@ -248,11 +259,25 @@ db_espnow_seq_rx_result_t db_espnow_seq_rx_update_peer(db_espnow_seq_rx_t *space
  * accepted, so the receiver can never be deafened by a sender that reboots - the deliberate
  * trade this rule keeps from the old code.
  *
- * REBOOT INSIDE THE WINDOW - the one documented cost. If a sender restarts while this space's
- * `last_seq` is still at or below DB_ESPNOW_SEQ_DUP_WINDOW (i.e. the receiver started tracking
- * it only a few packets ago), the sender's first frames look like duplicates and are dropped
- * until its counter passes `last_seq`. That is at most 33 frames, once, and it heals itself.
- * It is strictly better than the alternative, which is never detecting a duplicate at all.
+ * REBOOT INSIDE THE WINDOW. A sender that restarts while this space's `last_seq` is still within
+ * DB_ESPNOW_SEQ_DUP_WINDOW of its new numbers restarts INSIDE the duplicate window. Its frames
+ * would look like duplicates, so the rule distinguishes the two shapes: a MAC retry is an
+ * isolated repeat (seq == last_seq, and a retry storm repeats the SAME number), a restart is an
+ * ASCENDING RUN. The space remembers the previous duplicate-classified number and the length of
+ * the current run; a duplicate exactly one above the previous one extends the run, anything else
+ * starts a new run of 1. When the run reaches DB_ESPNOW_SEQ_RESTART_RUN (3) it is a restart: the
+ * run state is cleared and the packet falls through to db_espnow_seq_rx_update(), which
+ * resynchronises through its backward branch. The loss is bounded at 2 frames, once. Any
+ * non-duplicate classification clears the run.
+ *
+ * THE ONE PATTERN THIS CAN GET WRONG: three late MAC retries of three DIFFERENT frames arriving
+ * in ascending order (say N-3, N-2, N-1 after N) would look like a restart and rewind the space
+ * backwards - the next real frames would then be counted as FORWARD with a spurious gap, and the
+ * three retries would be forwarded as new. That is not reachable in practice: the transmit path
+ * is single-flight (db_espnow_tx_path.c - one esp_now_send() at a time, the next only after the
+ * send callback), so every retry of frame N finishes before frame N+1 is handed to the radio and
+ * a retry can only ever repeat the CURRENT last_seq - the same number again, never an ascending
+ * sequence of older ones.
  *
  * @param rx Space state
  * @param seq Sequence number just received in this space

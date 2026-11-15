@@ -76,6 +76,11 @@ static db_link_stats_report_t sample_report(void) {
     r.counters.send_cb_timeout = 0xBBBBBBBBU;
     r.counters.send_cb_late = 0xDEADBEEFU;
     r.counters.drop_duplicate = 0xC0FFEE01U;
+    r.counters.dup_source_count = 3U;
+    memcpy(r.counters.dup_sources[0].mac, MAC_A, 6);
+    r.counters.dup_sources[0].duplicates = 0x01020304U;
+    memcpy(r.counters.dup_sources[1].mac, MAC_B, 6);
+    r.counters.dup_sources[1].duplicates = 7U;
     return r;
 }
 
@@ -86,9 +91,9 @@ static void test_pack_layout(void) {
     const db_link_stats_report_t r = sample_report();
     uint8_t out[128];
     memset(out, 0xEE, sizeof(out));
-    assert(db_link_stats_pack(&r, out, sizeof(out)) == 66U);
+    assert(db_link_stats_pack(&r, out, sizeof(out)) == 108U);
     assert(DB_LINK_STATS_V1_LEN == 62U);     // the acceptance floor never moves
-    assert(DB_LINK_STATS_LEN == 66U);        // what this firmware emits
+    assert(DB_LINK_STATS_LEN == 108U);       // what this firmware emits
     assert(out[0] == 1U);                       // version
     assert(out[1] == 2U);                       // role: beacon
     assert(memcmp(&out[2], MAC_A, 6) == 0);
@@ -108,7 +113,16 @@ static void test_pack_layout(void) {
     assert(le32(out, 54) == 0xBBBBBBBBU);
     assert(le32(out, 58) == 0xDEADBEEFU);
     assert(le32(out, 62) == 0xC0FFEE01U);       // appended 2026-11-15: drop_duplicate
-    assert(out[66] == 0xEE);                    // nothing written past the record
+    assert(out[66] == 3U);                      // dup_source_count (may exceed the slots)
+    assert(out[67] == 4U);                      // dup_source_slots
+    assert(memcmp(&out[68], MAC_A, 6) == 0);    // slot 0
+    assert(le32(out, 74) == 0x01020304U);
+    assert(memcmp(&out[78], MAC_B, 6) == 0);    // slot 1
+    assert(le32(out, 84) == 7U);
+    for (size_t i = 88; i < 108; i++) {         // slots 2 and 3 unclaimed: all zero
+        assert(out[i] == 0U);
+    }
+    assert(out[108] == 0xEE);                   // nothing written past the record
 }
 
 /**
@@ -116,13 +130,13 @@ static void test_pack_layout(void) {
  */
 static void test_unpack_rules(void) {
     const db_link_stats_report_t r = sample_report();
-    uint8_t buf[80];
+    uint8_t buf[128];
     memset(buf, 0, sizeof(buf));
-    assert(db_link_stats_pack(&r, buf, sizeof(buf)) == 66U);
+    assert(db_link_stats_pack(&r, buf, sizeof(buf)) == 108U);
     db_link_stats_report_t back;
     memset(&back, 0, sizeof(back));
-    assert(db_link_stats_unpack(buf, 66U, &back));
-    assert(memcmp(&back, &r, sizeof(r)) == 0);
+    assert(db_link_stats_unpack(buf, 108U, &back));
+    assert(memcmp(&back, &r, sizeof(r)) == 0);       // the table round-trips
 
     /* A unit on firmware older than 2026-11-15 sends only the 62 version-1 bytes: still
      * accepted, and the appended field reads as zero rather than as whatever was in the buffer. */
@@ -130,18 +144,46 @@ static void test_unpack_rules(void) {
     assert(db_link_stats_unpack(buf, 62U, &back));
     assert(back.counters.send_cb_late == 0xDEADBEEFU);
     assert(back.counters.drop_duplicate == 0U);
+    assert(back.counters.dup_source_count == 0U);
+    for (size_t i = 0; i < DB_LINK_STATS_DUP_SOURCES; i++) {
+        assert(back.counters.dup_sources[i].duplicates == 0U);
+        assert(memcmp(back.counters.dup_sources[i].mac, "\0\0\0\0\0\0", 6) == 0);
+    }
+
+    /* A 66-byte record (drop_duplicate but no table, firmware from earlier on 2026-11-15) is
+     * accepted with an empty table. */
+    memset(&back, 0xFF, sizeof(back));
+    assert(db_link_stats_unpack(buf, 66U, &back));
+    assert(back.counters.drop_duplicate == 0xC0FFEE01U);
+    assert(back.counters.dup_source_count == 0U);
+    for (size_t i = 0; i < DB_LINK_STATS_DUP_SOURCES; i++) {
+        assert(back.counters.dup_sources[i].duplicates == 0U);
+    }
+
+    /* The reader clamps the slot count to the whole entries actually present: 68 + 15 bytes holds
+     * one whole entry and half of the next, though the record says 4 slots. */
+    memset(&back, 0xFF, sizeof(back));
+    assert(db_link_stats_unpack(buf, 83U, &back));
+    assert(back.counters.dup_source_count == 3U);
+    assert(back.counters.dup_sources[0].duplicates == 0x01020304U);
+    assert(back.counters.dup_sources[1].duplicates == 0U);
+    // and a record that claims more slots than this reader has is clamped to its own table
+    buf[67] = 9U;
+    assert(db_link_stats_unpack(buf, 108U, &back));
+    assert(back.counters.dup_sources[1].duplicates == 7U);
+    buf[67] = 4U;
 
     // A later firmware appends fields: this reader must still accept it and ignore the rest.
-    buf[66] = 0x5A;
-    assert(db_link_stats_unpack(buf, 74U, &back));
+    buf[108] = 0x5A;
+    assert(db_link_stats_unpack(buf, 116U, &back));
     assert(back.counters.send_cb_late == 0xDEADBEEFU);
     assert(back.counters.drop_duplicate == 0xC0FFEE01U);
 
     assert(!db_link_stats_unpack(buf, 61U, &back));     // truncated
     buf[0] = 2U;
-    assert(!db_link_stats_unpack(buf, 66U, &back));     // unknown version
+    assert(!db_link_stats_unpack(buf, 108U, &back));    // unknown version
     buf[0] = 1U;
-    assert(db_link_stats_pack(&r, buf, 65U) == 0U);     // output too small
+    assert(db_link_stats_pack(&r, buf, 107U) == 0U);     // output too small
     assert(db_link_stats_pack(NULL, buf, sizeof(buf)) == 0U);
 }
 
@@ -160,8 +202,76 @@ static void test_fits_tunnel_and_packet(void) {
     fmav_status_t st;
     memset(&st, 0, sizeof(st));
     const uint16_t len = fmav_msg_tunnel_encode_to_frame_buf(frame, 1, 68, &t, &st);
-    assert(len <= 83U);     // 10 header + 5 fixed TUNNEL fields + 66 + 2 CRC (trailing zeros may shorten it)
+    assert(len <= 125U);    // 10 header + 5 fixed TUNNEL fields + 108 + 2 CRC (trailing zeros may shorten it)
+    assert(DB_LINK_STATS_LEN <= 128U);
     assert(len <= 215U);
+}
+
+/**
+ * Duplicate-source slot policy: claim, increment, table-full raises only dup_source_count, and
+ * the sum rule against drop_duplicate.
+ */
+static void test_record_duplicate_policy(void) {
+    static const uint8_t M1[6] = {1, 1, 1, 1, 1, 1};
+    static const uint8_t M2[6] = {2, 2, 2, 2, 2, 2};
+    static const uint8_t M3[6] = {3, 3, 3, 3, 3, 3};
+    static const uint8_t M4[6] = {4, 4, 4, 4, 4, 4};
+    static const uint8_t M5[6] = {5, 5, 5, 5, 5, 5};
+    static const uint8_t M6[6] = {6, 6, 6, 6, 6, 6};
+    db_link_stats_counters_t c;
+    memset(&c, 0, sizeof(c));
+
+    db_link_stats_record_duplicate(&c, M1);                  // claim slot 0
+    db_link_stats_record_duplicate(&c, M1);                  // increment
+    db_link_stats_record_duplicate(&c, M2);                  // claim slot 1
+    assert(c.dup_source_count == 2U && c.drop_duplicate == 3U);
+    assert(memcmp(c.dup_sources[0].mac, M1, 6) == 0 && c.dup_sources[0].duplicates == 2U);
+    assert(memcmp(c.dup_sources[1].mac, M2, 6) == 0 && c.dup_sources[1].duplicates == 1U);
+
+    db_link_stats_record_duplicate(&c, M3);
+    db_link_stats_record_duplicate(&c, M4);                  // table now full
+    assert(c.dup_source_count == 4U && c.drop_duplicate == 5U);
+
+    // sum rule: equal while no more than DUP_SOURCES distinct sources
+    uint32_t sum = 0;
+    for (size_t i = 0; i < DB_LINK_STATS_DUP_SOURCES; i++) sum += c.dup_sources[i].duplicates;
+    assert(sum == c.drop_duplicate);
+
+    // table full: a new source raises dup_source_count (and drop_duplicate) and nothing else
+    const db_link_stats_dup_entry_t before[DB_LINK_STATS_DUP_SOURCES] = {c.dup_sources[0], c.dup_sources[1],
+                                                                         c.dup_sources[2], c.dup_sources[3]};
+    db_link_stats_record_duplicate(&c, M5);
+    db_link_stats_record_duplicate(&c, M6);
+    db_link_stats_record_duplicate(&c, M5);                  // an unseen source is never remembered
+    assert(c.dup_source_count == 7U && c.drop_duplicate == 8U);
+    for (size_t i = 0; i < DB_LINK_STATS_DUP_SOURCES; i++) {
+        assert(memcmp(before[i].mac, c.dup_sources[i].mac, 6) == 0 && before[i].duplicates == c.dup_sources[i].duplicates);
+    }
+    db_link_stats_record_duplicate(&c, M1);                  // known sources still count
+    assert(c.dup_sources[0].duplicates == 3U);
+
+    // sum rule: strictly less once the table overflowed
+    sum = 0;
+    for (size_t i = 0; i < DB_LINK_STATS_DUP_SOURCES; i++) sum += c.dup_sources[i].duplicates;
+    assert(sum <= c.drop_duplicate && sum < c.drop_duplicate);
+
+    // dup_source_count saturates at 255
+    c.dup_source_count = 255U;
+    db_link_stats_record_duplicate(&c, M6);
+    assert(c.dup_source_count == 255U);
+
+    // NULL source still counts the duplicate itself; NULL counters is ignored
+    const uint32_t d = c.drop_duplicate;
+    db_link_stats_record_duplicate(&c, NULL);
+    assert(c.drop_duplicate == d + 1U);
+    db_link_stats_record_duplicate(NULL, M1);
+
+    // the snapshot carries the table
+    db_link_stats_counters_t snap;
+    memset(&snap, 0xFF, sizeof(snap));
+    db_link_stats_snapshot(&c, &snap);
+    assert(snap.dup_source_count == 255U && snap.dup_sources[0].duplicates == 3U);
+    assert(memcmp(snap.dup_sources[3].mac, M4, 6) == 0);
 }
 
 /**
@@ -282,6 +392,7 @@ int main(void) {
     test_pack_layout();
     test_unpack_rules();
     test_fits_tunnel_and_packet();
+    test_record_duplicate_policy();
     test_snapshot_and_inc();
     test_auto_target();
     test_resolve_destination();
