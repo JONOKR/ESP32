@@ -37,15 +37,19 @@ if(DEFINED DB_ROLE)
     # the external antenna. Channel is explicit (not just relying on the
     # stock default) so all three roles are guaranteed to agree even if the
     # stock default ever changes upstream.
-    # Addressed control frames (ESPNOW_UNICAST=1) are the JONOKR default: measured
-    # 2026-11-14 to remove the GCS's one-second protocol timeouts, which is the failure
-    # that cost a flight on 2026-11-01 (memory.md 5.7). It is baked for ALL THREE roles
-    # because mode 1 needs both ends on it - a mixed fleet gets a meaningless uplink-loss
-    # counter on the older unit. The no-role fallback stays mode 0 (db_parameters.h).
+    # ESPNOW_UNICAST stays 0 (broadcast) by default. Mode 1 was briefly the baked
+    # default on 2026-11-14 because it removes the GCS's one-second protocol timeouts,
+    # but it is **not safe to fly yet**: measured 2026-11-15 at -78 dBm, ESP-NOW unicast
+    # retries DELIVER A FRAME TWICE, and 3 of 9 mission uploads failed with the FC
+    # answering MAV_MISSION_INVALID_SEQUENCE after a duplicated MISSION_REQUEST was
+    # answered twice. A duplicated COMMAND_LONG would execute twice - arm, takeoff or a
+    # mode change. The decision doc's Trap 8 assumed 802.11 de-duplicates by sequence
+    # control so the receiver sees one copy; on ESP-NOW that is false. See memory.md 5.7.
+    # Do not restore this line until the receive path drops duplicate ESP-NOW sequence
+    # numbers; mode 1 is still selectable per unit by parameter for measurement.
     target_compile_definitions(${COMPONENT_LIB} PRIVATE
             "DB_BUILD_DEFAULT_CHANNEL=6"
-            "DB_BUILD_DEFAULT_EN_EXT_ANT=true"
-            "DB_BUILD_DEFAULT_UNICAST=DB_ESPNOW_UNICAST_CONTROL")
+            "DB_BUILD_DEFAULT_EN_EXT_ANT=true")
     # Antenna switch, by board. These are Seeed XIAO units built against the
     # generic board profile, so the Kconfig RF-switch path never compiles in and
     # ant_use_ext would drive nothing (see db_configure_antenna). Only the XIAO
