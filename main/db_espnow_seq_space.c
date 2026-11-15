@@ -109,3 +109,35 @@ db_espnow_seq_rx_result_t db_espnow_seq_rx_update(db_espnow_seq_rx_t *rx, const 
     rx->last_seq = seq;
     return result;
 }
+
+/**
+ * See db_espnow_seq_space.h.
+ *
+ * @param rx Space state
+ */
+void db_espnow_seq_rx_reset(db_espnow_seq_rx_t *rx) {
+    if (rx == NULL) {
+        return;
+    }
+    rx->initialised = false;
+    rx->last_seq = 0;
+}
+
+/**
+ * See db_espnow_seq_space.h.
+ *
+ * @param spaces Array of per-peer spaces
+ * @param space_count Entries in spaces
+ * @param index Peer slot (negative = no peer)
+ * @param seq Received sequence number
+ * @param lost_total That peer's loss total
+ * @return What the number meant
+ */
+db_espnow_seq_rx_result_t db_espnow_seq_rx_update_peer(db_espnow_seq_rx_t *spaces, const uint8_t space_count,
+                                                      const int16_t index, const uint32_t seq,
+                                                      uint16_t *lost_total) {
+    if (spaces == NULL || index < 0 || (uint16_t) index >= (uint16_t) space_count) {
+        return DB_ESPNOW_SEQ_RX_FIRST;
+    }
+    return db_espnow_seq_rx_update(&spaces[index], seq, lost_total);
+}

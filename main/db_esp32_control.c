@@ -609,10 +609,14 @@ _Noreturn void control_module_esp_now() {
                                  db_espnow_uart_evt.source_mac[2], db_espnow_uart_evt.source_mac[3],
                                  db_espnow_uart_evt.source_mac[4], db_espnow_uart_evt.source_mac[5]);
                     }
+                    /* The sender's MAC comes with the queue element; on the GND it is what the
+                     * sysid -> MAC table is built from, so a control frame can be addressed to
+                     * the drone its target_system names. */
                     db_parse_mavlink_from_radio(NULL, NULL, db_espnow_uart_evt.data, db_espnow_uart_evt.data_len,
                                                  espnow_parser,
                                                  DB_PARAM_RADIO_MODE != DB_WIFI_MODE_ESPNOW_AIR ||
-                                                 db_espnow_uart_evt.origin != DB_ESPNOW_ORIGIN_AIR);
+                                                 db_espnow_uart_evt.origin != DB_ESPNOW_ORIGIN_AIR,
+                                                 db_espnow_uart_evt.source_mac);
                 }
             } else if (DB_PARAM_SERIAL_PROTO == DB_SERIAL_PROTOCOL_UBX_BEACON) {
                 // Beacon role: the serial device is a GPS - never forward radio
@@ -796,7 +800,7 @@ _Noreturn void control_module_udp_tcp() {
                         // Parse, so we can listen in and react to certain messages - function will send parsed messages to serial link.
                         // We can not write to serial first since we might inject packets and do not know when to do so to not "destroy" an existign packet
                         db_parse_mavlink_from_radio(connected_tcp_clients, udp_conn_list, tcp_client_buffer, recv_length,
-                                                     &tcp_parsers[i], true);
+                                                     &tcp_parsers[i], true, NULL);   // TCP: no peer MAC
                     } else if (DB_PARAM_SERIAL_PROTO == DB_SERIAL_PROTOCOL_UBX_BEACON) {
                         // Beacon role: apply MAC-addressed fleet tunnels; never write to the GPS
                         db_gps_beacon_handle_radio(tcp_client_buffer, recv_length);
@@ -831,7 +835,7 @@ _Noreturn void control_module_udp_tcp() {
                 // We can not write to serial first since we might inject packets and do not know when to do so to not "destroy" an existing packet
                 fmav_status_reset_rx(&udp_parser.status);
                 db_parse_mavlink_from_radio(connected_tcp_clients, udp_conn_list, udp_buffer, recv_length,
-                                             &udp_parser, true);
+                                             &udp_parser, true, NULL);   // UDP: no peer MAC
             } else if (DB_PARAM_SERIAL_PROTO == DB_SERIAL_PROTOCOL_UBX_BEACON) {
                 // Beacon role: apply MAC-addressed fleet tunnels; never write to the GPS
                 db_gps_beacon_handle_radio(udp_buffer, recv_length);
@@ -941,7 +945,8 @@ _Noreturn void control_module_ble() {
                 // Parse, so we can listen in and react to certain messages - function will send parsed messages to serial link.
                 // We cannot write to serial first since we might inject packets and do not know when to do so to not "destroy" an
                 // existing packet
-                db_parse_mavlink_from_radio(NULL, NULL, bleData.data, bleData.data_len, &ble_parser, true);
+                db_parse_mavlink_from_radio(NULL, NULL, bleData.data, bleData.data_len, &ble_parser, true,
+                                            NULL);   // BLE: no peer MAC
             } else if (DB_PARAM_SERIAL_PROTO == DB_SERIAL_PROTOCOL_UBX_BEACON) {
                 // Beacon role: apply MAC-addressed fleet tunnels; never write to the GPS
                 db_gps_beacon_handle_radio(bleData.data, bleData.data_len);

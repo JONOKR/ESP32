@@ -70,8 +70,15 @@ typedef enum {
  * The address today's DB_ESPNOW_DEST_AUTO rule would pick, before the "is it a registered
  * peer" check (which needs ESP-NOW and stays with the caller).
  *
- * AIR: the learnt GND MAC. GND: the one AIR peer, only when exactly one is known - with
- * several, a single-flight path cannot fan out and a broadcast reaches them all in one slot.
+ * AIR: the learnt GND MAC. GND: the one AIR peer, only when exactly one is known - this function
+ * is given no way to tell which of several a packet is for, and a broadcast at least reaches them
+ * all in one slot.
+ *
+ * It is no longer the only answer for a GND with several peers: a GND->AIR control frame in
+ * ESPNOW_UNICAST mode 1 is routed by the sysid it targets (db_espnow_sysid_map.h,
+ * db_espnow_route_frame_targeted()), which resolves to exactly one destination without any
+ * fan-out. This remains the fallback for a target that is not known, and the whole rule for
+ * mode 2's DB_ESPNOW_DEST_AUTO.
  *
  * @param unicast_enabled ESPNOW_UNICAST != DB_ESPNOW_UNICAST_OFF
  * @param is_air true in the ESP-NOW AIR role (beacon included), false on the GND

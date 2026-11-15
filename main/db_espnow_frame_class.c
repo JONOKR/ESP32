@@ -167,6 +167,28 @@ db_espnow_frame_route_t db_espnow_route_frame(const uint8_t unicast_mode, const 
                                               const uint32_t msgid, const uint8_t *payload,
                                               const uint16_t payload_len, const uint16_t frame_len,
                                               const uint16_t max_alone_len) {
+    return db_espnow_route_frame_targeted(unicast_mode, dir, msgid, payload, payload_len, frame_len, max_alone_len,
+                                          NULL);
+}
+
+/**
+ * See db_espnow_frame_class.h.
+ *
+ * @param unicast_mode ESPNOW_UNICAST
+ * @param dir Direction of travel
+ * @param msgid MAVLink message id
+ * @param payload Message payload
+ * @param payload_len Valid bytes in payload
+ * @param frame_len Whole frame length
+ * @param max_alone_len ESP-NOW payload limit
+ * @param target The frame's target vehicle, or NULL
+ * @return The routing decision
+ */
+db_espnow_frame_route_t db_espnow_route_frame_targeted(const uint8_t unicast_mode, const db_espnow_link_dir_t dir,
+                                                       const uint32_t msgid, const uint8_t *payload,
+                                                       const uint16_t payload_len, const uint16_t frame_len,
+                                                       const uint16_t max_alone_len,
+                                                       const db_espnow_frame_target_t *target) {
     db_espnow_frame_route_t route;
     memset(&route, 0, sizeof(route));
     route.travel_alone = false;
@@ -195,6 +217,25 @@ db_espnow_frame_route_t db_espnow_route_frame(const uint8_t unicast_mode, const 
             route.dest_mode = DB_ESPNOW_DEST_BROADCAST;
         }
         return route;
+    }
+    /* GND->AIR, with the frame's target vehicle known: route by it (2026-11-14). This is what
+     * gives a fleet its uplink retries back - before it, a second peer (the GPS beacon) meant the
+     * GND addressed nothing at all. Still exactly one destination per frame; see the header. */
+    if (dir == DB_ESPNOW_LINK_GND_TO_AIR && target != NULL) {
+        if (target->target_sysid == 0U) {
+            /* Every vehicle. One broadcast reaches them all in one airtime slot; choosing a peer
+             * for it would hide a fleet-wide command from the rest of the fleet. */
+            route.dest_mode = DB_ESPNOW_DEST_BROADCAST;
+            return route;
+        }
+        if (target->sysid_mac != NULL) {
+            route.dest_mode = DB_ESPNOW_DEST_PEER;
+            memcpy(route.dest_mac, target->sysid_mac, DB_ESPNOW_MAC_ADDR_LEN);
+            return route;
+        }
+        /* Named a vehicle this GND has not heard from (or whose peer registration failed): fall
+         * through to the pre-existing rule - the single known peer if there is exactly one, else
+         * broadcast. That is the one-drone behaviour measured on 2026-11-14, kept intact. */
     }
     route.dest_mode = DB_ESPNOW_DEST_CONTROL;
     return route;

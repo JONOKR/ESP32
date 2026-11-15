@@ -113,6 +113,18 @@ typedef struct {
     uint32_t last_seq;      // last sequence number seen in this space
 } db_espnow_seq_rx_t;
 
+/* Receiver spaces the GND keeps for the units it hears: one per possible entry of
+ * db_esp_now_clients_list_t, indexed exactly as update_peer_list() indexes that list.
+ *
+ * WHY THESE LIVE OUTSIDE THE TRANSMITTED STRUCT. The GND's per-peer state used to be the
+ * uint16_t last_seq_num field of db_esp_now_bpeer_info_t, which rides in the 211-byte
+ * internal-telemetry frame; the receiving AIR checks that frame's length against
+ * sizeof(db_esp_now_clients_list_t) exactly. Widening the field to hold a 32-bit sequence
+ * number would add 19 x 2 bytes and push the frame past the 215 B ESP-NOW payload limit,
+ * breaking it for every unit. So the sequence state is GND-local and the wire format is
+ * untouched - see db_esp_now.h at last_seq_num. */
+#define DB_ESPNOW_SEQ_PEER_SPACES DB_ESPNOW_MAX_BROADCAST_PEERS
+
 /** What one received sequence number meant. */
 typedef enum {
     DB_ESPNOW_SEQ_RX_FIRST = 0,     // first packet of this space: adopted, nothing counted
@@ -135,5 +147,37 @@ typedef enum {
  * @return What the number meant
  */
 db_espnow_seq_rx_result_t db_espnow_seq_rx_update(db_espnow_seq_rx_t *rx, uint32_t seq, uint16_t *lost_total);
+
+/**
+ * Forget a space, so the next packet seen in it is adopted instead of compared.
+ *
+ * Needed wherever a space is (re)attached to a sender: the GND's per-peer spaces are an array
+ * indexed by peer slot, and a slot handed to a different unit must not inherit the previous
+ * one's sequence number - that would count the difference between two unrelated counters as
+ * loss, which is the very bug adopt-the-first-packet exists to prevent.
+ *
+ * @param rx Space state (NULL is ignored)
+ */
+void db_espnow_seq_rx_reset(db_espnow_seq_rx_t *rx);
+
+/**
+ * Account one received sequence number against one entry of an array of spaces.
+ *
+ * The GND's side of db_espnow_seq_rx_update(): the spaces live in a GND-local array while the
+ * loss total lives in the transmitted peer-list entry, so the two are passed separately. The
+ * index is the one update_peer_list() returned, including its -1 error value, and an index
+ * outside the array is ignored rather than trusted - the peer list and this array must agree in
+ * length, and if they ever stop agreeing the failure should be "no accounting" and not a write
+ * past the array.
+ *
+ * @param spaces Array of per-peer spaces
+ * @param space_count Number of entries in spaces
+ * @param index Peer slot, as returned by update_peer_list() (negative = no peer)
+ * @param seq Sequence number just received from that peer
+ * @param lost_total That peer's saturating 16-bit loss total
+ * @return What the number meant; DB_ESPNOW_SEQ_RX_FIRST for an ignored index
+ */
+db_espnow_seq_rx_result_t db_espnow_seq_rx_update_peer(db_espnow_seq_rx_t *spaces, uint8_t space_count,
+                                                      int16_t index, uint32_t seq, uint16_t *lost_total);
 
 #endif // DB_ESP32_DB_ESPNOW_SEQ_SPACE_H

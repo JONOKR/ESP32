@@ -165,6 +165,24 @@ bool db_espnow_addressed_data_dest(const uint8_t *tunnel_payload, uint16_t paylo
                                    uint8_t mac_out[DB_ESPNOW_MAC_ADDR_LEN]);
 
 /**
+ * What the GND knows about one frame's target vehicle (2026-11-14).
+ *
+ * Passed as NULL by every caller that has not looked at the frame's target_system - then routing
+ * behaves exactly as it did before the sysid -> MAC table existed.
+ */
+typedef struct {
+    /** The frame's target_system. fastmavlink sets it for us: fmav_check_frame_buf() reads it at
+     *  the message entry's target_system_ofs and leaves it 0 for a message that has no such
+     *  field or whose field was cut off by MAVLink v2 trailing-zero truncation. 0 therefore means
+     *  "every vehicle, or no target at all" and never names a unit. */
+    uint8_t target_sysid;
+    /** MAC the GND has learnt for target_sysid AND verified is a registered ESP-NOW peer, or NULL
+     *  when the sysid is unknown, unregistered, or target_sysid is 0. The caller does the lookup
+     *  and the registration check because both need state this pure module cannot see. */
+    const uint8_t *sysid_mac;
+} db_espnow_frame_target_t;
+
+/**
  * Routing of one complete MAVLink frame read from the serial port.
  *
  * Only ESPNOW_UNICAST mode 1 ever returns travel_alone. Mode 0 and mode 2 get exactly the
@@ -180,6 +198,9 @@ bool db_espnow_addressed_data_dest(const uint8_t *tunnel_payload, uint16_t paylo
  *    limit (the largest, an ADDRESSED_DATA TUNNEL, is at most 158 B signed against 215 B), so
  *    this is a guard, not a code path.
  *
+ * This is db_espnow_route_frame_targeted() with no knowledge of the frame's target vehicle; the
+ * firmware calls that one, and new callers should too.
+ *
  * @param unicast_mode ESPNOW_UNICAST (DB_ESPNOW_ADDRESSING_*)
  * @param dir Direction of travel
  * @param msgid MAVLink message id of a frame that parsed with a valid CRC
@@ -192,5 +213,50 @@ bool db_espnow_addressed_data_dest(const uint8_t *tunnel_payload, uint16_t paylo
 db_espnow_frame_route_t db_espnow_route_frame(uint8_t unicast_mode, db_espnow_link_dir_t dir, uint32_t msgid,
                                               const uint8_t *payload, uint16_t payload_len, uint16_t frame_len,
                                               uint16_t max_alone_len);
+
+/**
+ * Routing of one complete MAVLink frame, using the frame's target vehicle where it is known.
+ *
+ * db_espnow_route_frame() is this function with target == NULL, i.e. the behaviour before the
+ * GND could resolve a target_system to a MAC. Everything that function documents still holds;
+ * this adds one step to the GND->AIR destination priority of a control frame in mode 1:
+ *
+ *   (a) the MAC inside a well-formed ADDRESSED_DATA tunnel - the GCS being explicit wins, and a
+ *       malformed one broadcasts rather than guessing (unchanged);
+ *   (b) target->sysid_mac, when target->target_sysid is not 0 and the caller resolved it to a
+ *       registered peer - NEW;
+ *   (c) DB_ESPNOW_DEST_BROADCAST when target->target_sysid is 0: that means every vehicle, so it
+ *       must reach every vehicle. One broadcast does, in one airtime slot; picking "the single
+ *       known peer" for it would silently deliver a fleet-wide command to one unit, and fanning
+ *       it out to N peers is the one thing the single-flight send path cannot do;
+ *   (d) DB_ESPNOW_DEST_CONTROL - the single known peer, else broadcast - when the target is named
+ *       but unknown to the table, which is also exactly what a one-drone link did before this
+ *       existed and what it keeps doing until the first frame is learnt;
+ *   (e) broadcast, from DB_ESPNOW_DEST_CONTROL, when there is no single known peer.
+ *
+ * AIR->GND is deliberately untouched: an AIR addresses its one GND, which it learnt from the
+ * GND's own packets, and the frames it sends (COMMAND_ACK, PARAM_VALUE, STATUSTEXT and the rest)
+ * mostly carry no target_system at all. Reading target_sysid there would send them broadcast and
+ * throw away the downlink half of mode 1 - the half that has worked for any fleet size since
+ * 684f75e and that targets the 2026-11-01 failures.
+ *
+ * **Every case still resolves to exactly one destination**, so one payload is still one
+ * esp_now_send() on the single-flight, order-preserving send path, and there is no N-way
+ * duplication anywhere.
+ *
+ * @param unicast_mode ESPNOW_UNICAST (DB_ESPNOW_ADDRESSING_*)
+ * @param dir Direction of travel
+ * @param msgid MAVLink message id of a frame that parsed with a valid CRC
+ * @param payload Message payload (msg.payload); read only for TUNNEL. May be NULL otherwise.
+ * @param payload_len Valid bytes in payload (msg.len)
+ * @param frame_len Length of the whole MAVLink frame on the wire
+ * @param max_alone_len Largest payload one ESP-NOW packet carries (DB_ESPNOW_PAYLOAD_MAXSIZE)
+ * @param target What is known about the frame's target vehicle, or NULL for "not inspected"
+ * @return The routing decision
+ */
+db_espnow_frame_route_t db_espnow_route_frame_targeted(uint8_t unicast_mode, db_espnow_link_dir_t dir, uint32_t msgid,
+                                                       const uint8_t *payload, uint16_t payload_len,
+                                                       uint16_t frame_len, uint16_t max_alone_len,
+                                                       const db_espnow_frame_target_t *target);
 
 #endif // DB_ESP32_DB_ESPNOW_FRAME_CLASS_H

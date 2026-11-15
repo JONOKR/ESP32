@@ -97,7 +97,16 @@ extern QueueHandle_t db_uart_write_queue;    // Queue that contains data to be w
 
 typedef struct {
     int8_t gnd_rssi;               // RSSI in dBm of that peer when we received the last message
-    uint16_t last_seq_num;          // last sequ. number received by the GND station ToDO: Not something we need to send via internal telemetry
+    // Low 16 bits of the last sequence number received from that peer. NO LONGER USED FOR LOSS
+    // ACCOUNTING and read by nobody - upstream's own "not something we need to send" still
+    // stands. The GND keeps the real, full-width sequence state locally (db_espnow_gnd_peer_seq
+    // in db_esp_now.c); this field could not hold it, because the struct rides in the 211-byte
+    // internal-telemetry frame whose length the receiving AIR checks against
+    // sizeof(db_esp_now_clients_list_t) exactly, so 19 x 2 more bytes would push it past the
+    // 215 B ESP-NOW payload limit and break the frame for every unit. It is still written, with
+    // exactly the value it always held, so that the frame is unchanged in layout and in meaning;
+    // dropping it is a job for whenever this frame is next resized (both ends in lockstep).
+    uint16_t last_seq_num;
     uint16_t gnd_rx_lost_packets;   // number of lost packets on the GND side
     uint8_t broadcast_peer_mac[ESP_NOW_ETH_ALEN];  // mac address of a peer that sent us broadcast messages
 } __attribute__((__packed__)) db_esp_now_bpeer_info_t;
@@ -125,6 +134,14 @@ typedef struct {
  * @return pointer to the peer list, or NULL before ESP-NOW is initialised
  */
 const db_esp_now_clients_list_t *db_espnow_peer_list(void);
+
+/**
+ * Whether a MAC is currently a registered ESP-NOW peer and can therefore be addressed.
+ *
+ * @param peer_mac MAC to test (NULL returns false)
+ * @return true if the MAC can be used as an addressed destination
+ */
+bool db_espnow_is_registered_peer(const uint8_t *peer_mac);
 
 typedef enum {
     DB_ESPNOW_SEND_CB,

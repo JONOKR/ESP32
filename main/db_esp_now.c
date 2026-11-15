@@ -518,16 +518,49 @@ static bool db_espnow_register_peer(const uint8_t peer_mac[ESP_NOW_ETH_ALEN]) {
 }
 
 /**
+ * Whether a MAC is currently a registered ESP-NOW peer, i.e. whether esp_now_send() could
+ * address it at all.
+ *
+ * Exists so the routing glue in db_serial.c can check a MAC it resolved from the sysid -> MAC
+ * table without reaching into ESP-NOW itself: peer registration (and its failure modes - a full
+ * peer table, ESP-NOW not yet up) stays the business of this file.
+ *
+ * @param peer_mac MAC to test (NULL returns false)
+ * @return true if the MAC can be used as an addressed destination
+ */
+bool db_espnow_is_registered_peer(const uint8_t *peer_mac) {
+    if (peer_mac == NULL) {
+        return false;
+    }
+    return esp_now_is_peer_exist(peer_mac);
+}
+
+/**
  * MAC address to send the next ESP-NOW packet to, or NULL to broadcast it.
  *
  * Returns an address only when DB_PARAM_ESPNOW_UNICAST asks for one and exactly one peer
  * is known, so a default build broadcasts exactly as it always has.
  *
- * **Why exactly one peer.** The send path is single-flight - it waits for the
- * send callback so packet order is preserved - and one payload must therefore remain one
- * esp_now_send() call. With several AIR units a broadcast also reaches all of them in one
- * airtime slot where N unicasts cost N, on a link whose goodput the whole fleet shares.
- * Per-destination fan-out needs per-peer queues, which is a larger change.
+ * **Why exactly one peer - and why that is now only a fallback.** The send path is single-flight
+ * - it waits for the send callback so packet order is preserved - and one payload must therefore
+ * remain one esp_now_send() call. With several AIR units this function has no way to tell which
+ * one a frame is for, so it gives up and broadcasts, which at least reaches all of them in one
+ * airtime slot where N unicasts would cost N on a link the whole fleet shares.
+ *
+ * **Superseded for GND->AIR control frames (2026-11-14), and the decision doc's reasoning with
+ * it.** docs/decisions/2026-11-10-link-reliability-architecture.md argued that per-destination
+ * routing would need fan-out and per-peer queues. It does not. Measured that day: with the GPS
+ * beacon powered the GND knows two peers, so this function returned NULL and the GND addressed
+ * **zero** control frames per mission upload against 26-28 with the beacon off - losing the
+ * MAC-layer retries that removed 1.1-3.1 s protocol stalls at range, in exactly the
+ * configuration that will fly. The GND now learns which MAC each MAVLink sysid lives behind
+ * (db_espnow_sysid_map.h) and routes a control frame by the target_system the GCS already puts in
+ * it (db_espnow_route_frame_targeted()). **That is safe where fan-out would not have been,
+ * because each frame still resolves to exactly ONE destination:** one payload is still one
+ * esp_now_send(), the single-flight order-preserving path is untouched, and nothing is duplicated
+ * N ways. A frame for every vehicle (target_system 0) stays broadcast - one slot, whole fleet -
+ * rather than being fanned out. This function remains the fallback for a control frame whose
+ * target is named but not yet learnt, and for mode 2.
  *
  * The two roles learn their counterpart differently and neither is guaranteed: the GND
  * fills db_esp_now_clients_list from received packets, the AIR side records the GND's MAC
@@ -599,9 +632,70 @@ static void db_espnow_count_uplink_loss(const uint32_t seq_num, const bool addre
     }
 }
 
+/* The GND's receive-side sequence state, one space per entry of db_esp_now_clients_list,
+ * indexed identically (update_peer_list()). GND-LOCAL ON PURPOSE: the peer-list entry that
+ * goes on air has only a uint16_t for this, and widening it would break the 211-byte
+ * internal-telemetry frame - see db_espnow_seq_space.h at DB_ESPNOW_SEQ_PEER_SPACES. Owned by
+ * the ESP-NOW task, which is the only caller of db_espnow_process_rcv_data(). */
+static db_espnow_seq_rx_t db_espnow_gnd_peer_seq[DB_ESPNOW_SEQ_PEER_SPACES];
+
+/**
+ * Count ESP-NOW packets lost on the downlink from one AIR peer (AIR -> GND), from gaps in that
+ * peer's sequence number.
+ *
+ * **The bug this replaces, measured live on 2026-11-14.** This used to compare the sequence
+ * number against the peer entry's `last_seq_num`, which update_peer_list() initialises to 0, and
+ * add the difference. So the *first* packet from a unit that was already running counted its
+ * entire sequence number as lost: the beacon had sent 16384 packets, the GND booted when the
+ * beacon's counter stood at ~10437, and the GND reported 10429 lost - more than the beacon had
+ * sent since the GND booted. That figure travels to the AIR in the peer-list frame and out to the
+ * GCS as RADIO_STATUS.rxerrors, i.e. it was the instrument the whole link investigation reads.
+ * Two further consequences of the old arithmetic are gone with it: `last_seq_num` was 16 bits, so
+ * past 65 536 packets from one peer every single packet counted a fresh ~seq_num-sized "gap"; and
+ * the `+=` was 16-bit, so the total wrapped silently instead of pinning at "losing everything".
+ *
+ * **The rule is now the one the AIR side has always used** (db_espnow_seq_rx_update()): adopt the
+ * first packet of a space without counting anything, add forward gaps, saturate at UINT16_MAX
+ * (the GCS reads a delta, and a pinned counter still reads as total loss), and clear the total on
+ * a backward step - a sender reboot or a replay - so the link stays usable. Only the full 32-bit
+ * sequence state moved out of the transmitted struct; the reported total stays where it was.
+ *
+ * @param peer_index Peer slot as returned by update_peer_list()
+ * @param seq_num Sequence number from the header of the packet just received from that peer
+ */
+static void db_espnow_count_downlink_loss(const int16_t peer_index, const uint32_t seq_num) {
+    if (db_esp_now_clients_list == NULL || peer_index < 0 || peer_index >= (int16_t) DB_ESPNOW_SEQ_PEER_SPACES) {
+        return;
+    }
+    db_esp_now_bpeer_info_t *peer = &db_esp_now_clients_list->db_esp_now_bpeer_info[peer_index];
+    /* Copied in and out rather than passed by address: the entry is a packed struct, so
+     * gnd_rx_lost_packets sits at an odd offset and a pointer to it is unaligned - which the
+     * compiler warns about and which these cores would have to fix up at every access. */
+    uint16_t lost_total = peer->gnd_rx_lost_packets;
+    const db_espnow_seq_rx_result_t result = db_espnow_seq_rx_update_peer(
+            db_espnow_gnd_peer_seq, DB_ESPNOW_SEQ_PEER_SPACES, peer_index, seq_num, &lost_total);
+    peer->gnd_rx_lost_packets = lost_total;
+    if (result == DB_ESPNOW_SEQ_RX_BACKWARD) {
+        ESP_LOGW(TAG, "Sequence number lower than expected. Sender did reset or packet may be part of a replay attack.");
+        // accept packet anyway for now to make for a more robust link
+    }
+    /* The wire field is kept populated with the low 16 bits of the last sequence number, exactly
+     * the value the old code stored there, so the 211-byte frame is unchanged in layout and in
+     * meaning. Nothing reads it any more: the AIR side takes only gnd_rssi and
+     * gnd_rx_lost_packets out of the frame, and its own comment has said since upstream that it
+     * is "not something we need to send". It is left in place because removing it would resize
+     * the frame, which needs both ends reflashed in lockstep. */
+    peer->last_seq_num = (uint16_t) seq_num;
+}
+
 /**
  * Add a new ESP-NOW broadcast peer to the list of known ESP-NOW peers. Checks if peer is already known based on MAC.
  * List is then used to keep track of the RSSI, packet loss and signal quality on GND side.
+ *
+ * A newly taken slot gets a cleared sequence space and a cleared loss total, so a slot that is
+ * ever handed to a different unit starts from "nothing seen yet" rather than inheriting the
+ * previous unit's counter - which would count the difference between two unrelated sequence
+ * numbers as loss.
  *
  * @param esp_now_clients List of broadcast peers (ESP-NOW) with their RSSI
  * @param broadcast_peer_mac MAC address of a potentially new broadcast peer
@@ -624,6 +718,13 @@ int16_t update_peer_list(db_esp_now_clients_list_t *esp_now_clients, uint8_t bro
         db_esp_now_bpeer_info_t db_esp_now_bpeer_info = {.gnd_rssi = -127, .last_seq_num = 0, .gnd_rx_lost_packets = 0};
         memcpy(db_esp_now_bpeer_info.broadcast_peer_mac, broadcast_peer_mac, ESP_NOW_ETH_ALEN);
         esp_now_clients->db_esp_now_bpeer_info[esp_now_clients->size] = db_esp_now_bpeer_info;
+        /* Clear the GND-local sequence space of the slot this peer is taking (see
+         * db_espnow_count_downlink_loss()). The array is zero-initialised and slots are never
+         * released today, so this only matters if that ever changes - which is exactly when
+         * forgetting it would reintroduce the bug. */
+        if (esp_now_clients->size < DB_ESPNOW_SEQ_PEER_SPACES) {
+            db_espnow_seq_rx_reset(&db_espnow_gnd_peer_seq[esp_now_clients->size]);
+        }
         esp_now_clients->size++; // Increment the size of the list
         /* Register with ESP-NOW too, so packets can be addressed to this peer when
          * DB_PARAM_ESPNOW_UNICAST asks for it. Harmless while broadcasting. */
@@ -682,19 +783,8 @@ void db_espnow_process_rcv_data(uint8_t *data, uint16_t data_len, uint8_t *src_a
             if (peer_index != -1) {
                 // Update the list with RSSI and packet loss only on the GND side.
                 db_esp_now_clients_list->db_esp_now_bpeer_info[peer_index].gnd_rssi = rssi;
-            // check packet sequence number
-                if (db_esp_now_clients_list->db_esp_now_bpeer_info[peer_index].last_seq_num < db_esp_now_packet->db_esp_now_packet_header.seq_num) {
-                // Count the lost packets per peer since the last received packet
-                    db_esp_now_clients_list->db_esp_now_bpeer_info[peer_index].gnd_rx_lost_packets +=
-                        (db_esp_now_packet->db_esp_now_packet_header.seq_num -
-                        db_esp_now_clients_list->db_esp_now_bpeer_info[peer_index].last_seq_num - 1);
-                } else {
-                    ESP_LOGW(TAG, "Sequence number lower than expected. Sender did reset or packet may be part of a replay attack.");
-                // accept packet anyway for now to make for a more robust link
-                    db_esp_now_clients_list->db_esp_now_bpeer_info[peer_index].gnd_rx_lost_packets = 0;
-                }
-
-                db_esp_now_clients_list->db_esp_now_bpeer_info[peer_index].last_seq_num = db_esp_now_packet->db_esp_now_packet_header.seq_num;
+                // check packet sequence number
+                db_espnow_count_downlink_loss(peer_index, db_esp_now_packet->db_esp_now_packet_header.seq_num);
             }
         } else if (DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_AIR && origin == DB_ESPNOW_ORIGIN_GND) {
             // AIR link quality must describe the GND link, never a neighbouring AIR peer.

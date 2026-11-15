@@ -46,6 +46,7 @@
 
 #include "db_mavlink_msgs.h"
 #include "db_espnow_frame_class.h"
+#include "db_espnow_sysid_map.h"
 
 #define TAG "DB_SERIAL"
 
@@ -71,6 +72,77 @@ static uint ltm_frames_in_buffer = 0;
 static uint ltm_frames_in_buffer_pnt = 0;
 
 static fmav_message_t msg;
+
+/* Which MAC each MAVLink system id lives behind, learnt from the radio stream. Filled by
+ * db_espnow_learn_sysid_source() while parsing received frames and read by
+ * db_serial_espnow_route_frame() when sending, which is why it lives here beside both: this file
+ * owns the MAVLink view of the radio link in both directions. Both of those run in the ESP-NOW
+ * control task - one loop drains the radio-receive queue and reads the serial port - so the table
+ * needs no locking.
+ *
+ * GND only - an AIR unit has exactly one destination (its GND) and needs no table. Learning runs
+ * in every ESPNOW_UNICAST mode so that switching a live unit to mode 1 with a parameter write
+ * (the documented way to switch an in-service unit, see db_parameters.h) finds the table already
+ * populated instead of broadcasting until each unit happens to speak again. */
+static db_espnow_sysid_map_t db_espnow_sysid_map;
+static bool db_espnow_sysid_map_ready = false;
+
+/**
+ * Record which radio unit a MAVLink system id was just heard from.
+ *
+ * Called for every frame the GND receives over the radio that decoded with a valid CRC. The
+ * frame's own sysid is the vehicle (or component) that sent it and src_mac is the radio it came
+ * out of, so the pair is direct evidence and needs no protocol support. One MAC carries several
+ * sysids only in the sense that several *components* share it, which the table handles by keying
+ * on sysid alone - the drone's ESP32 (4/68) and its flight controller (4/1) both map sysid 4 to
+ * the same MAC and so agree.
+ *
+ * Does nothing unless this unit is the ESP-NOW GND: nothing else has more than one destination.
+ *
+ * @param src_mac MAC of the radio the frame arrived from, or NULL when the frame did not come
+ *                from the ESP-NOW radio (TCP, UDP, BLE - those links have no peer MAC)
+ * @param sysid The frame's source system id (0 is ignored - it names no unit)
+ */
+static void db_espnow_learn_sysid_source(const uint8_t *src_mac, const uint8_t sysid) {
+    if (src_mac == NULL || DB_PARAM_RADIO_MODE != DB_WIFI_MODE_ESPNOW_GND) {
+        return;
+    }
+    if (!db_espnow_sysid_map_ready) {
+        db_espnow_sysid_map_init(&db_espnow_sysid_map);
+        db_espnow_sysid_map_ready = true;
+    }
+    (void) db_espnow_sysid_map_learn(&db_espnow_sysid_map, sysid, src_mac);
+}
+
+/**
+ * MAC to address a frame for one target system to, or NULL if there is none to use.
+ *
+ * A learnt MAC is only usable if it is still a registered ESP-NOW peer - registration can have
+ * failed when the peer table was full (Trap 5), and such a unit is reached by broadcast. An entry
+ * whose MAC is no longer registered is dropped here rather than rejected again on every frame; if
+ * that unit is still alive its next packet re-learns it.
+ *
+ * @param target_sysid The frame's target_system (0 returns NULL - it names no unit)
+ * @return MAC of a registered peer carrying that system id, or NULL
+ */
+static const uint8_t *db_espnow_sysid_destination(const uint8_t target_sysid) {
+    if (!db_espnow_sysid_map_ready || target_sysid == 0U) {
+        return NULL;
+    }
+    const uint8_t *mac = db_espnow_sysid_map_lookup(&db_espnow_sysid_map, target_sysid);
+    if (mac == NULL) {
+        return NULL;
+    }
+    if (!db_espnow_is_registered_peer(mac)) {
+        /* Copy first: mac points into the entry that is about to be cleared, and forget_mac
+         * compares every other entry against it while clearing. */
+        uint8_t stale[DB_ESPNOW_MAC_ADDR_LEN];
+        memcpy(stale, mac, sizeof(stale));
+        (void) db_espnow_sysid_map_forget_mac(&db_espnow_sysid_map, stale);
+        return NULL;
+    }
+    return mac;
+}
 
 // global parser variables used by timers and mavlink parser functions
 fmav_status_t fmav_status_serial;    // fmav parser status struct for parser handling serial interface
@@ -275,9 +347,13 @@ void db_route_mavlink_response(uint8_t *buffer, uint16_t length, enum DB_MAVLINK
  * @param bytes_read Number of bytes in the buffer
  * @param parser Receive state for the independent input byte stream
  * @param allow_local_endpoint_handling Whether messages for this DroneBridge endpoint may be handled locally
+ * @param src_mac MAC of the ESP-NOW peer this byte stream came from, or NULL for a link that has
+ *                none (TCP, UDP, BLE). On the GND it is what feeds the sysid -> MAC table that
+ *                lets a control frame be addressed to the drone it names.
  */
 void db_parse_mavlink_from_radio(int *tcp_clients, udp_conn_list_t *udp_conns, uint8_t *buffer, int bytes_read,
-                                 db_mavlink_parser_t *parser, bool allow_local_endpoint_handling) {
+                                 db_mavlink_parser_t *parser, bool allow_local_endpoint_handling,
+                                 const uint8_t *src_mac) {
     if (parser == NULL) {
         ESP_LOGE(TAG, "Cannot parse MAVLink without parser state");
         return;
@@ -293,6 +369,11 @@ void db_parse_mavlink_from_radio(int *tcp_clients, udp_conn_list_t *udp_conns, u
             bool db_control_frame = false;
             if (result.res == FASTMAVLINK_PARSE_RESULT_OK) {
                 fmav_frame_buf_to_msg(&msg, &result, parser->frame_buf);
+                /* Learn which radio this system id lives behind, before any of the branches
+                 * below can consume or drop the frame - a fleet-management TUNNEL is just as
+                 * good evidence of where its sender lives as a telemetry frame. JONOKR addition
+                 * (2026-11-14); no-op unless this unit is the ESP-NOW GND. */
+                db_espnow_learn_sysid_source(src_mac, msg.sysid);
                 if (msg.msgid == FASTMAVLINK_MSG_ID_TUNNEL) {
                     uint16_t db_tunnel_type = fmav_msg_tunnel_get_field_payload_type(&msg);
                     if (db_tunnel_type == DB_ESPNOW_TUNNEL_ADDRESSED_DATA) {
@@ -386,6 +467,13 @@ void db_parse_mavlink_from_radio(int *tcp_clients, udp_conn_list_t *udp_conns, u
  * stays broadcast. A frame whose CRC did not check (or whose id fastmavlink does not know) is
  * never a control frame.
  *
+ * On the GND the frame's target vehicle is resolved here too (2026-11-14): fastmavlink has
+ * already put the frame's target_system in result->target_sysid (fmav_check_frame_buf() reads it
+ * generically from the message entry's target_system_ofs, so no per-message code is needed), and
+ * db_espnow_sysid_destination() turns it into the MAC of a registered peer when the GND has heard
+ * that system id. db_espnow_route_frame_targeted() applies the priority. The AIR side passes no
+ * target: it has one destination and its frames mostly carry no target_system at all.
+ *
  * @param result Parser result of the frame just completed (not modified; non-const only because fastmavlink's
  *               fmav_frame_buf_to_msg() is declared that way)
  * @param frame_buf The frame's bytes (the parser's frame buffer; not modified)
@@ -408,8 +496,13 @@ static bool db_serial_espnow_route_frame(fmav_result_t *result, uint8_t *frame_b
     fmav_frame_buf_to_msg(&msg, result, frame_buf);
     const db_espnow_link_dir_t dir = DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_GND ?
                                      DB_ESPNOW_LINK_GND_TO_AIR : DB_ESPNOW_LINK_AIR_TO_GND;
-    *route = db_espnow_route_frame(DB_PARAM_ESPNOW_UNICAST, dir, result->msgid, msg.payload, msg.len,
-                                   result->frame_len, DB_ESPNOW_PAYLOAD_MAXSIZE);
+    const db_espnow_frame_target_t target = {
+            .target_sysid = result->target_sysid,
+            .sysid_mac = db_espnow_sysid_destination(result->target_sysid),
+    };
+    *route = db_espnow_route_frame_targeted(DB_PARAM_ESPNOW_UNICAST, dir, result->msgid, msg.payload, msg.len,
+                                            result->frame_len, DB_ESPNOW_PAYLOAD_MAXSIZE,
+                                            dir == DB_ESPNOW_LINK_GND_TO_AIR ? &target : NULL);
     return route->travel_alone;
 }
 
