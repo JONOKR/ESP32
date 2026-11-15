@@ -75,6 +75,7 @@ static db_link_stats_report_t sample_report(void) {
     r.counters.drop_alloc_fail = 0xAAAAAAAAU;
     r.counters.send_cb_timeout = 0xBBBBBBBBU;
     r.counters.send_cb_late = 0xDEADBEEFU;
+    r.counters.drop_duplicate = 0xC0FFEE01U;
     return r;
 }
 
@@ -85,8 +86,9 @@ static void test_pack_layout(void) {
     const db_link_stats_report_t r = sample_report();
     uint8_t out[128];
     memset(out, 0xEE, sizeof(out));
-    assert(db_link_stats_pack(&r, out, sizeof(out)) == 62U);
-    assert(DB_LINK_STATS_V1_LEN == 62U);
+    assert(db_link_stats_pack(&r, out, sizeof(out)) == 66U);
+    assert(DB_LINK_STATS_V1_LEN == 62U);     // the acceptance floor never moves
+    assert(DB_LINK_STATS_LEN == 66U);        // what this firmware emits
     assert(out[0] == 1U);                       // version
     assert(out[1] == 2U);                       // role: beacon
     assert(memcmp(&out[2], MAC_A, 6) == 0);
@@ -105,7 +107,8 @@ static void test_pack_layout(void) {
     assert(le32(out, 50) == 0xAAAAAAAAU);
     assert(le32(out, 54) == 0xBBBBBBBBU);
     assert(le32(out, 58) == 0xDEADBEEFU);
-    assert(out[62] == 0xEE);                    // nothing written past the record
+    assert(le32(out, 62) == 0xC0FFEE01U);       // appended 2026-11-15: drop_duplicate
+    assert(out[66] == 0xEE);                    // nothing written past the record
 }
 
 /**
@@ -115,22 +118,30 @@ static void test_unpack_rules(void) {
     const db_link_stats_report_t r = sample_report();
     uint8_t buf[80];
     memset(buf, 0, sizeof(buf));
-    assert(db_link_stats_pack(&r, buf, sizeof(buf)) == 62U);
+    assert(db_link_stats_pack(&r, buf, sizeof(buf)) == 66U);
     db_link_stats_report_t back;
     memset(&back, 0, sizeof(back));
-    assert(db_link_stats_unpack(buf, 62U, &back));
+    assert(db_link_stats_unpack(buf, 66U, &back));
     assert(memcmp(&back, &r, sizeof(r)) == 0);
 
-    // A later firmware appends fields: a v1 reader must still accept it and ignore the rest.
-    buf[62] = 0x5A;
-    assert(db_link_stats_unpack(buf, 70U, &back));
+    /* A unit on firmware older than 2026-11-15 sends only the 62 version-1 bytes: still
+     * accepted, and the appended field reads as zero rather than as whatever was in the buffer. */
+    memset(&back, 0xFF, sizeof(back));
+    assert(db_link_stats_unpack(buf, 62U, &back));
     assert(back.counters.send_cb_late == 0xDEADBEEFU);
+    assert(back.counters.drop_duplicate == 0U);
+
+    // A later firmware appends fields: this reader must still accept it and ignore the rest.
+    buf[66] = 0x5A;
+    assert(db_link_stats_unpack(buf, 74U, &back));
+    assert(back.counters.send_cb_late == 0xDEADBEEFU);
+    assert(back.counters.drop_duplicate == 0xC0FFEE01U);
 
     assert(!db_link_stats_unpack(buf, 61U, &back));     // truncated
     buf[0] = 2U;
-    assert(!db_link_stats_unpack(buf, 62U, &back));     // unknown version
+    assert(!db_link_stats_unpack(buf, 66U, &back));     // unknown version
     buf[0] = 1U;
-    assert(db_link_stats_pack(&r, buf, 61U) == 0U);     // output too small
+    assert(db_link_stats_pack(&r, buf, 65U) == 0U);     // output too small
     assert(db_link_stats_pack(NULL, buf, sizeof(buf)) == 0U);
 }
 
@@ -141,7 +152,7 @@ static void test_unpack_rules(void) {
 static void test_fits_tunnel_and_packet(void) {
     fmav_tunnel_t t;
     memset(&t, 0, sizeof(t));
-    assert(sizeof(t.payload) >= DB_LINK_STATS_V1_LEN);
+    assert(sizeof(t.payload) >= DB_LINK_STATS_LEN);
     const db_link_stats_report_t r = sample_report();
     t.payload_type = 0xDB03;
     t.payload_length = (uint8_t) db_link_stats_pack(&r, t.payload, sizeof(t.payload));
@@ -149,7 +160,7 @@ static void test_fits_tunnel_and_packet(void) {
     fmav_status_t st;
     memset(&st, 0, sizeof(st));
     const uint16_t len = fmav_msg_tunnel_encode_to_frame_buf(frame, 1, 68, &t, &st);
-    assert(len <= 79U);     // 10 header + 5 fixed TUNNEL fields + 62 + 2 CRC (trailing zeros may shorten it)
+    assert(len <= 83U);     // 10 header + 5 fixed TUNNEL fields + 66 + 2 CRC (trailing zeros may shorten it)
     assert(len <= 215U);
 }
 

@@ -47,6 +47,12 @@ if(DEFINED DB_ROLE)
     # control so the receiver sees one copy; on ESP-NOW that is false. See memory.md 5.7.
     # Do not restore this line until the receive path drops duplicate ESP-NOW sequence
     # numbers; mode 1 is still selectable per unit by parameter for measurement.
+    # UPDATE 2026-11-15: the receive path now DOES drop duplicates
+    # (db_espnow_seq_rx_accept(), db_espnow_seq_space.h) and counts them in the link-stats
+    # report as drop_duplicate. The default still stays 0 deliberately: the fix is proven
+    # by host tests only. It needs the duplicate-command check re-run AT RANGE, with real
+    # loss - the same check at bench signal strength passes without a single retry ever
+    # happening, which is why the defect was missed in the first place.
     target_compile_definitions(${COMPONENT_LIB} PRIVATE
             "DB_BUILD_DEFAULT_CHANNEL=6"
             "DB_BUILD_DEFAULT_EN_EXT_ANT=true")

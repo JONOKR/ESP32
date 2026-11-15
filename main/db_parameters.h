@@ -124,14 +124,21 @@ typedef bool (*db_param_output_callback_t)(const uint8_t *line, size_t line_leng
  * packet is sent once and a lost one is gone. An addressed frame gets a MAC-layer
  * ACK and automatic hardware retries.
  *
- * **The JONOKR role images default to mode 1** (DB_BUILD_DEFAULT_UNICAST below); a build
- * with no -D DB_ROLE keeps mode 0, i.e. stock DroneBridge behaviour. Measured 2026-11-14
- * at -77 to -81 dBm (memory.md 5.7): what mode 1 removes is not frame loss - telemetry
- * stays broadcast - but the GCS's one-second protocol timeouts. In mode 0 a lost mission
- * item is only noticed when a retry timer expires (4-8 items per upload took 1.1-3.1 s);
- * in mode 1 the MAC retries repair it in milliseconds and no item exceeded 70 ms. The
- * command round trip to the flight controller went from 4 impaired samples in 40, worst
- * case 2.3 s, to none in 80, worst case 183 ms.
+ * **Every image defaults to mode 0** (DB_BUILD_DEFAULT_UNICAST below). Mode 1 was briefly
+ * the role-baked default on 2026-11-14 and was reverted on 2026-11-15 (a62e55a): at
+ * -78 dBm, ESP-NOW unicast retries DELIVER A FRAME TWICE, and 3 of 9 mission uploads
+ * failed with the FC answering MAV_MISSION_INVALID_SEQUENCE after a duplicated
+ * MISSION_REQUEST was answered twice. A duplicated COMMAND_LONG would execute twice.
+ * The receive path now drops duplicates (db_espnow_seq_rx_accept()), but that fix is
+ * proven by host tests only, so the default stays 0 until the duplicate-command check
+ * has been re-run AT RANGE with real loss. See memory.md 5.7.
+ *
+ * What mode 1 does buy, measured 2026-11-14 at -77 to -81 dBm: not less frame loss -
+ * telemetry stays broadcast - but the end of the GCS's one-second protocol timeouts. In
+ * mode 0 a lost mission item is only noticed when a retry timer expires (4-8 items per
+ * upload took 1.1-3.1 s); in mode 1 no item exceeded 70 ms, and the command round trip to
+ * the flight controller went from 4 impaired samples in 40, worst case 2.3 s, to none in
+ * 80, worst case 183 ms.
  *
  * **Mode 1 requires both ends on ESP32 4f60b57 or newer.** An older AIR still receives
  * everything but its RADIO_STATUS.fixed uplink-loss count becomes meaningless, and a unit

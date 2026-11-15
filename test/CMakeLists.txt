@@ -81,3 +81,20 @@ target_include_directories(db_espnow_gnd_seq_test PRIVATE
 
 add_test(NAME db_espnow_gnd_seq_test
         COMMAND db_espnow_gnd_seq_test)
+
+# Receive-path de-duplication: an ESP-NOW unicast retry delivers the same frame twice, which
+# failed 3 of 9 mission uploads at range and would execute a duplicated COMMAND_LONG twice
+# (2026-11-15). Covers the classification, the window, the sender-reboot resync and its
+# documented edge case, space independence, loss arithmetic and the drop counter.
+add_executable(db_espnow_dedup_test
+        db_espnow_dedup_test.c
+        ../main/db_espnow_seq_space.c
+        ../main/db_espnow_link_stats.c)
+
+target_compile_features(db_espnow_dedup_test PRIVATE c_std_11)
+target_compile_options(db_espnow_dedup_test PRIVATE -Wall -Wextra)
+target_include_directories(db_espnow_dedup_test PRIVATE
+        ../main)
+
+add_test(NAME db_espnow_dedup_test
+        COMMAND db_espnow_dedup_test)

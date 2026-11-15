@@ -55,6 +55,7 @@ void db_link_stats_snapshot(const db_link_stats_counters_t *src, db_link_stats_c
     dst->drop_alloc_fail = db_link_stats_load(&src->drop_alloc_fail);
     dst->send_cb_timeout = db_link_stats_load(&src->send_cb_timeout);
     dst->send_cb_late = db_link_stats_load(&src->send_cb_late);
+    dst->drop_duplicate = db_link_stats_load(&src->drop_duplicate);
 }
 
 /**
@@ -90,7 +91,7 @@ static uint32_t db_link_stats_get_u32(const uint8_t *in) {
  * @return Bytes written, or 0 on error
  */
 size_t db_link_stats_pack(const db_link_stats_report_t *report, uint8_t *out, size_t out_len) {
-    if (report == NULL || out == NULL || out_len < DB_LINK_STATS_V1_LEN) {
+    if (report == NULL || out == NULL || out_len < DB_LINK_STATS_LEN) {
         return 0;
     }
     const db_link_stats_counters_t *c = &report->counters;
@@ -112,7 +113,8 @@ size_t db_link_stats_pack(const db_link_stats_report_t *report, uint8_t *out, si
     db_link_stats_put_u32(&out[50], c->drop_alloc_fail);
     db_link_stats_put_u32(&out[54], c->send_cb_timeout);
     db_link_stats_put_u32(&out[58], c->send_cb_late);
-    return DB_LINK_STATS_V1_LEN;
+    db_link_stats_put_u32(&out[62], c->drop_duplicate);
+    return DB_LINK_STATS_LEN;
 }
 
 /**
@@ -145,5 +147,9 @@ bool db_link_stats_unpack(const uint8_t *in, size_t in_len, db_link_stats_report
     c->drop_alloc_fail = db_link_stats_get_u32(&in[50]);
     c->send_cb_timeout = db_link_stats_get_u32(&in[54]);
     c->send_cb_late = db_link_stats_get_u32(&in[58]);
+    /* Appended field: a report from a unit on firmware older than 2026-11-15 stops at 62 bytes,
+     * and the append-only rule says a missing field reads as zero rather than rejecting the
+     * report. Written explicitly because the caller does not have to clear the struct. */
+    c->drop_duplicate = (in_len >= DB_LINK_STATS_LEN) ? db_link_stats_get_u32(&in[62]) : 0U;
     return true;
 }

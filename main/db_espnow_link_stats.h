@@ -42,7 +42,9 @@
  * ============================================================================================
  * Carrier: MAVLink v2 TUNNEL (msg id 385), payload_type = 0xDB03
  *          (DB_ESPNOW_TUNNEL_LINK_STATS), target_system = 0, target_component = 0,
- *          payload_length = 62 for version 1. MAVLink header sysid = the unit's MAVLink
+ *          payload_length = 66 (62 before drop_duplicate was appended on 2026-11-15; still
+ *          version 1, and a reader must accept any payload_length >= 62 and treat the bytes it
+ *          did not get as zero). MAVLink header sysid = the unit's MAVLink
  *          system id (db_get_mav_sys_id(), may be 0 before it has learnt one), compid = 68
  *          (MAV_COMP_ID_TELEMETRY_RADIO). Do NOT identify the unit by sysid - several AIR units
  *          can share sysid 1 before fleet numbering; use the MAC in the payload.
@@ -80,6 +82,15 @@
  *                                         written off (its fate is unknown) and sending resumed
  *   58   4   u32     send_cb_late         send callbacks that arrived with nothing in flight, i.e.
  *                                         after a timeout recovery; ignored for delivery counting
+ *   62   4   u32     drop_duplicate       APPENDED 2026-11-15. Received packets dropped because
+ *                                         their ESP-NOW sequence number had already been seen in
+ *                                         their sequence space: an ESP-NOW unicast retry delivered
+ *                                         the frame a second time (db_espnow_seq_rx_accept()).
+ *                                         NOT a loss and not counted as one. Expected to be 0 in
+ *                                         ESPNOW_UNICAST=0, where nothing is ever retried; a
+ *                                         non-zero value in mode 1 is the duplicate-delivery
+ *                                         defect being contained. A reader that gets
+ *                                         payload_length 62 from an older unit reads it as 0.
  *
  * Every counter is free-running since boot and wraps modulo 2^32 - read them as deltas with
  * unsigned 32-bit arithmetic. Each sent packet ends in exactly one of: delivered, failed,
@@ -116,8 +127,12 @@
 
 /** Version byte of the report layout described above. */
 #define DB_LINK_STATS_VERSION 1U
-/** Length in bytes of a version-1 report. */
+/** Smallest acceptable report: the field set version 1 shipped with, through send_cb_late. A
+ * reader must accept this length and every greater one - that is the append-only rule, and it is
+ * what lets a unit on older firmware keep reporting to a newer ground station. */
 #define DB_LINK_STATS_V1_LEN 62U
+/** Length in bytes of the report THIS firmware emits (V1 fields + drop_duplicate). */
+#define DB_LINK_STATS_LEN 66U
 
 /** Values of the report's role byte. GND/AIR match DB_ESPNOW_ORIGIN_GND/_AIR on purpose. */
 #define DB_LINK_STATS_ROLE_GND         0U
@@ -142,6 +157,7 @@ typedef struct {
     uint32_t drop_alloc_fail;
     uint32_t send_cb_timeout;
     uint32_t send_cb_late;
+    uint32_t drop_duplicate;
 } db_link_stats_counters_t;
 
 /** Everything a report carries: who is reporting, under which settings, and the counters. */
@@ -193,7 +209,7 @@ void db_link_stats_snapshot(const db_link_stats_counters_t *src, db_link_stats_c
  * @param report Report to serialise
  * @param out Output buffer
  * @param out_len Size of the output buffer
- * @return Number of bytes written (DB_LINK_STATS_V1_LEN), or 0 if out is too small or an
+ * @return Number of bytes written (DB_LINK_STATS_LEN), or 0 if out is too small or an
  *         argument is NULL
  */
 size_t db_link_stats_pack(const db_link_stats_report_t *report, uint8_t *out, size_t out_len);
@@ -202,7 +218,7 @@ size_t db_link_stats_pack(const db_link_stats_report_t *report, uint8_t *out, si
  * Parse a report in the wire format. Reference implementation of the reader side: the host
  * tests use it to pin the format, and it states the acceptance rules a ground-station parser
  * must follow (known version, payload at least DB_LINK_STATS_V1_LEN bytes, extra bytes
- * ignored).
+ * ignored, appended fields that are not there read as zero).
  *
  * @param in Received TUNNEL payload (the first payload_length bytes)
  * @param in_len payload_length

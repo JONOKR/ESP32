@@ -614,22 +614,40 @@ static const uint8_t *db_espnow_unicast_target(void) {
  * frame's 802.11 destination tells the spaces apart; both feed the one reported total. In mode 0
  * nothing is addressed and only the broadcast space ever moves, i.e. this counts exactly as it
  * did before spaces existed. The rule per space (adopt the first packet, add forward gaps,
- * saturate, clear on a backward step) is db_espnow_seq_rx_update(), unchanged in substance.
+ * saturate, resynchronise on a sender restart, drop a repeat) is db_espnow_seq_rx_accept().
+ *
+ * **It also decides whether the packet is new**, which is why it returns a bool. An ESP-NOW
+ * unicast retry is delivered to the application a second time (measured 2026-11-15, see
+ * db_espnow_seq_space.h), and a duplicated COMMAND_LONG reaching the flight controller would
+ * execute twice. A duplicate is reported here and dropped by the caller before it is forwarded
+ * anywhere; it is not counted as loss.
  *
  * @param seq_num Sequence number from the header of the packet just received from the GND
  * @param addressed true if the packet was addressed to this unit, false if it was broadcast
+ * @return true if the packet is new and may be processed, false if it is a duplicate and must
+ *         be dropped
  */
-static void db_espnow_count_uplink_loss(const uint32_t seq_num, const bool addressed) {
+static bool db_espnow_count_uplink_loss(const uint32_t seq_num, const bool addressed) {
     db_espnow_seq_rx_t *space = addressed ? &db_esp_signal_quality.air_seq_rx_addressed
                                           : &db_esp_signal_quality.air_seq_rx_broadcast;
-    if (db_espnow_seq_rx_update(space, seq_num, &db_esp_signal_quality.air_rx_packets_lost) ==
-        DB_ESPNOW_SEQ_RX_BACKWARD) {
-        /* Sequence went backwards: the GND rebooted and restarted at 0, or this is a
-         * replayed frame. Same choice the GND makes for its own direction - resynchronise
-         * and keep the link usable rather than discard a packet that decrypted correctly. */
-        ESP_LOGW(TAG, "Uplink sequence number lower than expected (%s space). GND did reset or packet may be part of a replay attack.",
+    const db_espnow_seq_rx_result_t result =
+            db_espnow_seq_rx_accept(space, seq_num, &db_esp_signal_quality.air_rx_packets_lost);
+    if (result == DB_ESPNOW_SEQ_RX_BACKWARD) {
+        /* Far below the last number seen: the GND rebooted and restarted at 0. Resynchronise and
+         * keep the link usable rather than discard a packet that decrypted correctly - a sender
+         * restart must never deafen this unit. A *small* backward step is the duplicate case
+         * below, and is no longer let through. */
+        ESP_LOGW(TAG, "Uplink sequence number far below expected (%s space). GND did reset - resynchronising.",
                  addressed ? "addressed" : "broadcast");
+    } else if (db_espnow_seq_rx_is_duplicate(result)) {
+        /* What used to be logged as "may be part of a replay attack" and then forwarded anyway.
+         * It is now acted upon: an ESP-NOW unicast retransmission delivering the same frame
+         * twice looks exactly like a replay, and both are handled by dropping it. */
+        ESP_LOGD(TAG, "Dropping duplicate uplink ESP-NOW packet seq %lu (%s space)",
+                 (unsigned long) seq_num, addressed ? "addressed" : "broadcast");
+        return false;
     }
+    return true;
 }
 
 /* The GND's receive-side sequence state, one space per entry of db_esp_now_clients_list,
@@ -660,24 +678,43 @@ static db_espnow_seq_rx_t db_espnow_gnd_peer_seq[DB_ESPNOW_SEQ_PEER_SPACES];
  * a backward step - a sender reboot or a replay - so the link stays usable. Only the full 32-bit
  * sequence state moved out of the transmitted struct; the reported total stays where it was.
  *
+ * **It also decides whether the packet is new**, the mirror of db_espnow_count_uplink_loss():
+ * an AIR unit's ESP-NOW unicast retry is delivered to this GND a second time, and a duplicated
+ * MISSION_REQUEST reaching the GCS is what failed 3 of 9 mission uploads on 2026-11-15. A
+ * duplicate is reported here and dropped by the caller before anything is forwarded to the GCS;
+ * it is not counted as loss.
+ *
  * @param peer_index Peer slot as returned by update_peer_list()
  * @param seq_num Sequence number from the header of the packet just received from that peer
+ * @return true if the packet is new and may be processed, false if it is a duplicate and must
+ *         be dropped
  */
-static void db_espnow_count_downlink_loss(const int16_t peer_index, const uint32_t seq_num) {
+static bool db_espnow_count_downlink_loss(const int16_t peer_index, const uint32_t seq_num) {
     if (db_esp_now_clients_list == NULL || peer_index < 0 || peer_index >= (int16_t) DB_ESPNOW_SEQ_PEER_SPACES) {
-        return;
+        /* No space to compare against: fail open, exactly as db_espnow_seq_rx_accept_peer() does
+         * for an index it will not trust. Dropping here would silence a peer outright. */
+        return true;
     }
     db_esp_now_bpeer_info_t *peer = &db_esp_now_clients_list->db_esp_now_bpeer_info[peer_index];
     /* Copied in and out rather than passed by address: the entry is a packed struct, so
      * gnd_rx_lost_packets sits at an odd offset and a pointer to it is unaligned - which the
      * compiler warns about and which these cores would have to fix up at every access. */
     uint16_t lost_total = peer->gnd_rx_lost_packets;
-    const db_espnow_seq_rx_result_t result = db_espnow_seq_rx_update_peer(
+    const db_espnow_seq_rx_result_t result = db_espnow_seq_rx_accept_peer(
             db_espnow_gnd_peer_seq, DB_ESPNOW_SEQ_PEER_SPACES, peer_index, seq_num, &lost_total);
     peer->gnd_rx_lost_packets = lost_total;
+    if (db_espnow_seq_rx_is_duplicate(result)) {
+        /* UNTIL 2026-11-15 THIS WAS "accept packet anyway for now to make for a more robust
+         * link", which is the duplicate-delivery defect: the repeat was detected, logged as a
+         * possible replay, and forwarded to the GCS regardless. The sequence space and the loss
+         * total are untouched above (db_espnow_seq_rx_accept() returns before accounting), so
+         * leave the wire field alone too and tell the caller to drop the packet. */
+        ESP_LOGD(TAG, "Dropping duplicate downlink ESP-NOW packet seq %lu from peer %d",
+                 (unsigned long) seq_num, (int) peer_index);
+        return false;
+    }
     if (result == DB_ESPNOW_SEQ_RX_BACKWARD) {
-        ESP_LOGW(TAG, "Sequence number lower than expected. Sender did reset or packet may be part of a replay attack.");
-        // accept packet anyway for now to make for a more robust link
+        ESP_LOGW(TAG, "Sequence number far below expected. Sender did reset - resynchronising.");
     }
     /* The wire field is kept populated with the low 16 bits of the last sequence number, exactly
      * the value the old code stored there, so the 211-byte frame is unchanged in layout and in
@@ -686,6 +723,7 @@ static void db_espnow_count_downlink_loss(const int16_t peer_index, const uint32
      * is "not something we need to send". It is left in place because removing it would resize
      * the frame, which needs both ends reflashed in lockstep. */
     peer->last_seq_num = (uint16_t) seq_num;
+    return true;
 }
 
 /**
@@ -737,7 +775,9 @@ int16_t update_peer_list(db_esp_now_clients_list_t *esp_now_clients, uint8_t bro
  * Steps to process received ESPNOW data. ESP firmware ensures that only correct packets are forwarded to us
  * 1. Decrypt & authenticate
  * 2. Check if we know the client based on MAC - update rssi in case we are GND - AIR side only expects to only ever have on GND peer anyways
- * 3. Check sequence number and if we are GND station then update lost packet count based on seq. numbers
+ * 3. Check sequence number: update the lost-packet count from gaps, and DROP the packet if that
+ *    sequence number has already been seen in its space - an ESP-NOW unicast retry delivers the
+ *    same frame twice (db_espnow_seq_space.h). Both roles, every packet type.
  * 4. Write payload to uart-queue so it can be processed by the control_espnow task
  *
  * @param data Received raw data via ESP-NOW
@@ -776,21 +816,24 @@ void db_espnow_process_rcv_data(uint8_t *data, uint16_t data_len, uint8_t *src_a
             return;
         }
 
-        /* Check if we know that peer already */
+        /* Check if we know that peer already. `is_new` carries the de-duplication verdict out of
+         * these branches; it stays true for a packet no sequence space tracks (see below). */
+        bool is_new = true;
         if (DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_GND && origin == DB_ESPNOW_ORIGIN_AIR) {
             db_esp_now_clients_list->gnd_noise_floor = noise_floor;
             int16_t peer_index = update_peer_list(db_esp_now_clients_list, src_addr);
             if (peer_index != -1) {
                 // Update the list with RSSI and packet loss only on the GND side.
                 db_esp_now_clients_list->db_esp_now_bpeer_info[peer_index].gnd_rssi = rssi;
-                // check packet sequence number
-                db_espnow_count_downlink_loss(peer_index, db_esp_now_packet->db_esp_now_packet_header.seq_num);
+                // check packet sequence number - and whether we have already had this packet
+                is_new = db_espnow_count_downlink_loss(peer_index,
+                                                      db_esp_now_packet->db_esp_now_packet_header.seq_num);
             }
         } else if (DB_PARAM_RADIO_MODE == DB_WIFI_MODE_ESPNOW_AIR && origin == DB_ESPNOW_ORIGIN_GND) {
             // AIR link quality must describe the GND link, never a neighbouring AIR peer.
             db_esp_signal_quality.air_rssi = rssi;
             db_esp_signal_quality.air_noise_floor = noise_floor;
-            db_espnow_count_uplink_loss(db_esp_now_packet->db_esp_now_packet_header.seq_num, addressed);
+            is_new = db_espnow_count_uplink_loss(db_esp_now_packet->db_esp_now_packet_header.seq_num, addressed);
             /* Learn the ground station's address so replies can be addressed to it. The
              * AIR side learnt nothing before 2026-11-11, which is why the first unicast
              * attempt went one way only. Re-register whenever the MAC changes - a
@@ -800,6 +843,34 @@ void db_espnow_process_rcv_data(uint8_t *data, uint16_t data_len, uint8_t *src_a
                 memcpy(db_espnow_gnd_mac, src_addr, ESP_NOW_ETH_ALEN);
                 db_espnow_gnd_mac_known = db_espnow_register_peer(db_espnow_gnd_mac);
             }
+        }
+        /* AIR-to-AIR packets (origin AIR on an AIR unit, DB_PARAM_ESPNOW_AIR2AIR) are tracked by
+         * no sequence space here and so are not de-duplicated. They cannot carry this defect: a
+         * sibling AIR is never an addressed destination - an AIR only ever addresses its GND
+         * (db_espnow_unicast_target()) - so an AIR-to-AIR frame is always broadcast, and the MAC
+         * layer never retries a broadcast. Giving them dedup would need per-source receive
+         * spaces on the AIR, which is new state and a new loss denominator; not worth it for a
+         * path with no duplicate mechanism. */
+
+        /* THE DE-DUPLICATION DROP, and the only place it happens on either role.
+         *
+         * It sits here deliberately: before the packet-type switch below, so EVERY ESP-NOW
+         * packet type is treated the same - user data, the GND's internal-telemetry peer-list
+         * frame, and the link-stats report (which travels inside a DATA packet) all share one
+         * sequence space per sender, and dropping a duplicate of one while letting a duplicate
+         * of another through would be an inconsistency with no justification.
+         *
+         * It is also before anything leaves this unit. On the AIR the only exit for received
+         * data is the db_uart_write_queue enqueue in the DATA branch below, which is what the
+         * control task writes to the flight controller's serial port - so a duplicated
+         * COMMAND_LONG never reaches the FC and cannot be executed twice. On the GND that same
+         * enqueue is the only exit towards the GCS, so a duplicated MISSION_REQUEST never
+         * reaches it. Nothing above this point forwards: update_peer_list(), the RSSI/noise
+         * floor fields and the GND-MAC learning are local state about a frame that genuinely
+         * did arrive, and are kept for exactly that reason. */
+        if (!is_new) {
+            db_link_stats_inc(&db_link_stats.drop_duplicate);
+            return;
         }
 
         /* Process packet depending on packet type */

@@ -45,6 +45,18 @@
  * MODE 0 is untouched by construction: nothing is ever addressed there, so the GND uses only
  * the broadcast space, which increments exactly as the single counter did.
  *
+ * DE-DUPLICATION (2026-11-15). The same state also answers "have I already seen this packet?".
+ * Measured at -78 dBm with ESPNOW_UNICAST=1: an ESP-NOW unicast retransmission is NOT
+ * transparent - the MAC layer's retry of an unacknowledged frame is delivered to the
+ * application a second time. A MISSION_REQUEST the flight controller sent once arrived at the
+ * GCS twice 15 ms apart, the GCS answered both, and the FC rejected the second item with
+ * MAV_MISSION_INVALID_SEQUENCE; 3 of 9 mission uploads failed that way. A duplicated
+ * COMMAND_LONG would *execute* twice - arm, takeoff, mode change - so this is a flight-safety
+ * defect, not a nuisance. db_espnow_seq_rx_accept() is the rule that drops the repeat; see its
+ * doc string for the classification and the window. Broadcast frames are never retried by the
+ * MAC, so mode 0 cannot produce a duplicate and the rule never fires there - but it still runs,
+ * and the host tests pin that a monotonic broadcast stream passes through untouched.
+ *
  * Pure C, host-tested.
  */
 
@@ -130,7 +142,28 @@ typedef enum {
     DB_ESPNOW_SEQ_RX_FIRST = 0,     // first packet of this space: adopted, nothing counted
     DB_ESPNOW_SEQ_RX_FORWARD = 1,   // advanced; any gap was added to the loss total
     DB_ESPNOW_SEQ_RX_BACKWARD = 2,  // not greater than the last: sender reset or replay; total cleared
+    DB_ESPNOW_SEQ_RX_DUPLICATE = 3, // already seen (or a reorder within the window): DROP, state untouched
 } db_espnow_seq_rx_result_t;
+
+/* How far below `last_seq` a sequence number is still taken for a repeat of something already
+ * delivered rather than for a sender that restarted at 0.
+ *
+ * WHY 32. One would be enough for the mechanism actually measured: the transmit path is
+ * single-flight (db_espnow_tx_path.c - one packet in the air at a time, the next leaves only
+ * after the send callback for this one), so the MAC's retry of frame N always completes before
+ * N+1 is handed to the radio, and a duplicate therefore arrives while `last_seq` is still N.
+ * The window is 32 so the rule does not depend on that invariant holding forever: it absorbs a
+ * duplicate delayed behind up to 32 newer frames, which is what any future pipelining or
+ * driver-level reordering could produce.
+ *
+ * WHY NOT LARGER. The window is the whole cost of the reboot edge case below: a sender that
+ * restarts while the receiver's `last_seq` is still inside the window has its first frames
+ * taken for duplicates until its counter passes `last_seq`, so the window bounds that burst at
+ * 33 frames, once, self-healing. 32 keeps that burst small - a few seconds of the GND's measured
+ * 3.5 packets/s - while still giving 32x the depth the measured mechanism needs.
+ * Anything below `last_seq - 32` is a restart
+ * and is accepted, which is why the rule can never deafen a receiver permanently. */
+#define DB_ESPNOW_SEQ_DUP_WINDOW 32U
 
 /**
  * Account one received sequence number against a space and a saturating 16-bit loss total.
@@ -140,6 +173,11 @@ typedef enum {
  * forward jump adds the gap, saturating at UINT16_MAX because the GCS reads a delta and a pinned
  * counter still reads as "losing everything"; anything not greater - a sender reboot or a replay
  * - clears the total and resynchronises, keeping the link usable.
+ *
+ * THIS IS THE ACCOUNTING PRIMITIVE, NOT THE RECEIVE RULE. It has no concept of a duplicate and
+ * always accepts. The firmware's receive path calls db_espnow_seq_rx_accept() instead, which
+ * classifies first and delegates here only for a packet it accepts. Kept separate so the loss
+ * arithmetic stays one small function with its own tests.
  *
  * @param rx Space state
  * @param seq Sequence number just received in this space
@@ -179,5 +217,82 @@ void db_espnow_seq_rx_reset(db_espnow_seq_rx_t *rx);
  */
 db_espnow_seq_rx_result_t db_espnow_seq_rx_update_peer(db_espnow_seq_rx_t *spaces, uint8_t space_count,
                                                       int16_t index, uint32_t seq, uint16_t *lost_total);
+
+/**
+ * Decide whether a received packet is new, and account it if it is. THE DE-DUPLICATION RULE.
+ *
+ * This is db_espnow_seq_rx_update() with the one case it used to wave through turned into a
+ * drop. Per space, because the spaces are independent counters and the same number legitimately
+ * appears in each:
+ *
+ *   - space not yet initialised  -> DB_ESPNOW_SEQ_RX_FIRST, adopted, nothing counted (unchanged)
+ *   - seq > last                 -> DB_ESPNOW_SEQ_RX_FORWARD, accepted, the gap counted as loss
+ *   - seq == last                -> DB_ESPNOW_SEQ_RX_DUPLICATE, DROPPED. This is the case the
+ *                                   2026-11-15 measurement produced: the transmit path is
+ *                                   single-flight, so a MAC-layer retry of frame N is delivered
+ *                                   again before N+1 has been sent.
+ *   - last - seq <= window       -> DB_ESPNOW_SEQ_RX_DUPLICATE, DROPPED: a repeat of an older
+ *                                   frame, or a reorder. See DB_ESPNOW_SEQ_DUP_WINDOW.
+ *   - seq further below last     -> DB_ESPNOW_SEQ_RX_BACKWARD, ACCEPTED and resynchronised, the
+ *                                   loss total cleared: the sender rebooted and restarted its
+ *                                   counter, exactly as before. Also covers the 32-bit wrap.
+ *
+ * A dropped duplicate leaves the space and the loss total completely untouched: it is not a
+ * loss, it must not clear the total (which a backward step does), and it must not move
+ * `last_seq` - so the loss arithmetic of the packets around it is unaffected.
+ *
+ * SECURITY. Dropping repeats strictly improves the AES/GCM replay position: a frame that
+ * decrypted and authenticated correctly but carries a sequence number already seen is exactly
+ * what a replay looks like, and the firmware now acts on that instead of only logging
+ * "packet may be part of a replay attack" and forwarding it. A genuine restart is still
+ * accepted, so the receiver can never be deafened by a sender that reboots - the deliberate
+ * trade this rule keeps from the old code.
+ *
+ * REBOOT INSIDE THE WINDOW - the one documented cost. If a sender restarts while this space's
+ * `last_seq` is still at or below DB_ESPNOW_SEQ_DUP_WINDOW (i.e. the receiver started tracking
+ * it only a few packets ago), the sender's first frames look like duplicates and are dropped
+ * until its counter passes `last_seq`. That is at most 33 frames, once, and it heals itself.
+ * It is strictly better than the alternative, which is never detecting a duplicate at all.
+ *
+ * @param rx Space state
+ * @param seq Sequence number just received in this space
+ * @param lost_total Loss total to update (shared between spaces by the caller); untouched for a
+ *                   duplicate
+ * @return What the number meant. The caller MUST drop the packet on
+ *         DB_ESPNOW_SEQ_RX_DUPLICATE and may forward it on every other value.
+ */
+db_espnow_seq_rx_result_t db_espnow_seq_rx_accept(db_espnow_seq_rx_t *rx, uint32_t seq, uint16_t *lost_total);
+
+/**
+ * db_espnow_seq_rx_accept() over one entry of an array of spaces, for the GND's per-peer spaces.
+ *
+ * Index handling is db_espnow_seq_rx_update_peer()'s: the index is the one update_peer_list()
+ * returned including its negative error value, and an index outside the array is ignored rather
+ * than trusted. An ignored index returns DB_ESPNOW_SEQ_RX_FIRST, i.e. "no accounting, do not
+ * drop" - failing open is right here, because failing closed would silently stop forwarding a
+ * peer's traffic if the two arrays ever stopped agreeing in length.
+ *
+ * @param spaces Array of per-peer spaces
+ * @param space_count Number of entries in spaces
+ * @param index Peer slot, as returned by update_peer_list() (negative = no peer)
+ * @param seq Sequence number just received from that peer
+ * @param lost_total That peer's saturating 16-bit loss total
+ * @return What the number meant; DB_ESPNOW_SEQ_RX_FIRST for an ignored index
+ */
+db_espnow_seq_rx_result_t db_espnow_seq_rx_accept_peer(db_espnow_seq_rx_t *spaces, uint8_t space_count,
+                                                      int16_t index, uint32_t seq, uint16_t *lost_total);
+
+/**
+ * Whether a classification means "do not forward this packet".
+ *
+ * One place to ask the question, so a role that forgets to drop is a missing call rather than a
+ * missing enum value.
+ *
+ * @param result A db_espnow_seq_rx_accept() result
+ * @return true if the packet is a duplicate and must be dropped
+ */
+static inline bool db_espnow_seq_rx_is_duplicate(const db_espnow_seq_rx_result_t result) {
+    return result == DB_ESPNOW_SEQ_RX_DUPLICATE;
+}
 
 #endif // DB_ESP32_DB_ESPNOW_SEQ_SPACE_H

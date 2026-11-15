@@ -141,3 +141,47 @@ db_espnow_seq_rx_result_t db_espnow_seq_rx_update_peer(db_espnow_seq_rx_t *space
     }
     return db_espnow_seq_rx_update(&spaces[index], seq, lost_total);
 }
+
+/**
+ * See db_espnow_seq_space.h.
+ *
+ * @param rx Space state
+ * @param seq Received sequence number
+ * @param lost_total Loss total to update; untouched for a duplicate
+ * @return What the number meant
+ */
+db_espnow_seq_rx_result_t db_espnow_seq_rx_accept(db_espnow_seq_rx_t *rx, const uint32_t seq, uint16_t *lost_total) {
+    if (rx == NULL || lost_total == NULL) {
+        /* Nothing to compare against: the same "could not account" answer db_espnow_seq_rx_update
+         * gives, and deliberately not a drop - a missing space must not stop forwarding data. */
+        return DB_ESPNOW_SEQ_RX_FIRST;
+    }
+    if (rx->initialised && seq <= rx->last_seq && (rx->last_seq - seq) <= DB_ESPNOW_SEQ_DUP_WINDOW) {
+        /* Already delivered (seq == last_seq is the measured MAC-retry case) or a reorder inside
+         * the window. Return WITHOUT touching rx->last_seq or *lost_total: a duplicate is not a
+         * loss, and letting it clear the total or rewind last_seq - which the backward branch of
+         * db_espnow_seq_rx_update() does - would corrupt the loss arithmetic of the real packets
+         * around it. Anything further below the window falls through as a sender restart. */
+        return DB_ESPNOW_SEQ_RX_DUPLICATE;
+    }
+    return db_espnow_seq_rx_update(rx, seq, lost_total);
+}
+
+/**
+ * See db_espnow_seq_space.h.
+ *
+ * @param spaces Array of per-peer spaces
+ * @param space_count Entries in spaces
+ * @param index Peer slot (negative = no peer)
+ * @param seq Received sequence number
+ * @param lost_total That peer's loss total
+ * @return What the number meant
+ */
+db_espnow_seq_rx_result_t db_espnow_seq_rx_accept_peer(db_espnow_seq_rx_t *spaces, const uint8_t space_count,
+                                                      const int16_t index, const uint32_t seq,
+                                                      uint16_t *lost_total) {
+    if (spaces == NULL || index < 0 || (uint16_t) index >= (uint16_t) space_count) {
+        return DB_ESPNOW_SEQ_RX_FIRST;
+    }
+    return db_espnow_seq_rx_accept(&spaces[index], seq, lost_total);
+}
