@@ -110,6 +110,40 @@
  *                                         no more than dup_source_slots distinct sources have ever
  *                                         produced one). A record shorter than 68 bytes has no table.
  *
+ * APPENDED 2026-11-22 - boot diagnostics. These sit AFTER the variable-length table, so unlike every
+ * field above them their offsets are COMPUTED, not fixed. A reader must derive them from the
+ * dup_source_slots byte it actually read:
+ *
+ *     reset_off = DB_LINK_STATS_DUP_OFFSET + 2 + dup_source_slots * DB_LINK_STATS_DUP_ENTRY_LEN
+ *
+ * which is 108 for this firmware's 4 slots. Hard-coding 108 would mis-read a unit whose table is a
+ * different size, and the table is explicitly allowed to grow without a version bump (see above).
+ *
+ *  reset_off+0  1  u8   reset_reason   esp_reset_reason() passed through unchanged; the values are
+ *                                      mirrored as DB_LINK_STATS_RST_* below. Constant for the life
+ *                                      of a boot. It exists because a unit that reboots mid-flight
+ *                                      otherwise looks identical in this report to one that was
+ *                                      power-cycled on purpose: on 2026-11-21 the GND's uptime_ms
+ *                                      went 785 s -> 3 s with every counter above it still zero, and
+ *                                      nothing in the report could say whether that was a brownout,
+ *                                      a panic, a watchdog or a hand on the USB plug. Reads 0 from
+ *                                      older firmware, which is also ESP_RST_UNKNOWN - so "absent"
+ *                                      and "could not determine" look alike, and a reader that cares
+ *                                      must tell them apart by payload_length.
+ *  reset_off+1  4  u32  min_free_heap  esp_get_minimum_free_heap_size(): low-water mark of free heap
+ *                                      since boot, in bytes. Where reset_reason is a post-mortem,
+ *                                      this is a LEADING indicator - heap trending down across a
+ *                                      flight predicts a panic before it happens. Worth the 4 bytes
+ *                                      because these aircraft fly rarely enough that spending a
+ *                                      whole flight per diagnosis is expensive. Reads 0 from older
+ *                                      firmware; a running unit never reports 0.
+ *
+ * Those two cost 5 bytes on air, taking an AIR unit's report from ~125 to ~130 bytes in its frame.
+ * That is a real if small cost for the AIR units, since a longer frame is likelier to be the one
+ * lost at range - see the emission note below. It costs the GND nothing: the GND writes its report
+ * straight to its serial link and never puts it on air, and the GND is the unit whose reboot is
+ * unexplained.
+ *
  * Every counter is free-running since boot and wraps modulo 2^32 - read them as deltas with
  * unsigned 32-bit arithmetic. Each sent packet ends in exactly one of: delivered, failed,
  * broadcast-ok (sent_broadcast - broadcast_failed), or written off by a timeout; so with no
@@ -158,8 +192,37 @@
 #define DB_LINK_STATS_DUP_ENTRY_LEN 10U
 /** Slots in the duplicate-source table this firmware keeps and emits. */
 #define DB_LINK_STATS_DUP_SOURCES 4U
-/** Length in bytes of the report THIS firmware emits (V1 fields + drop_duplicate + table) = 108. */
-#define DB_LINK_STATS_LEN (DB_LINK_STATS_DUP_OFFSET + 2U + DB_LINK_STATS_DUP_SOURCES * DB_LINK_STATS_DUP_ENTRY_LEN)
+/** End of the duplicate-source table in a report THIS firmware emits, i.e. where it puts
+ * reset_reason (108). A READER must compute this from the dup_source_slots byte it actually
+ * received instead of using this constant - see the wire format above. */
+#define DB_LINK_STATS_RESET_OFFSET \
+    (DB_LINK_STATS_DUP_OFFSET + 2U + DB_LINK_STATS_DUP_SOURCES * DB_LINK_STATS_DUP_ENTRY_LEN)
+/** Bytes appended 2026-11-22 after the table: reset_reason (1) + min_free_heap (4). */
+#define DB_LINK_STATS_BOOT_LEN 5U
+/** Length in bytes of the report THIS firmware emits (V1 + drop_duplicate + table + boot info) = 113. */
+#define DB_LINK_STATS_LEN (DB_LINK_STATS_RESET_OFFSET + DB_LINK_STATS_BOOT_LEN)
+
+/* esp_reset_reason_t values, mirrored from ESP-IDF v5.4 components/esp_system/include/esp_system.h
+ * so readers and the host tests can name them without pulling in ESP-IDF - this file is pure C on
+ * purpose. The firmware passes esp_reset_reason() straight through, so these are wire values and
+ * must never be renumbered. ESP-IDF only appends to that enum, so a value a reader does not know
+ * means "newer firmware than this reader" and should be shown as a number, not discarded. */
+#define DB_LINK_STATS_RST_UNKNOWN      0U
+#define DB_LINK_STATS_RST_POWERON      1U
+#define DB_LINK_STATS_RST_EXT          2U   /* external pin; not applicable on ESP32 classic */
+#define DB_LINK_STATS_RST_SW           3U   /* esp_restart() - a deliberate reboot */
+#define DB_LINK_STATS_RST_PANIC        4U   /* exception or panic: a firmware bug */
+#define DB_LINK_STATS_RST_INT_WDT      5U
+#define DB_LINK_STATS_RST_TASK_WDT     6U
+#define DB_LINK_STATS_RST_WDT          7U
+#define DB_LINK_STATS_RST_DEEPSLEEP    8U
+#define DB_LINK_STATS_RST_BROWNOUT     9U   /* supply sagged: power, cable or connector */
+#define DB_LINK_STATS_RST_SDIO        10U
+#define DB_LINK_STATS_RST_USB         11U   /* reset by the USB peripheral, e.g. the host re-enumerating */
+#define DB_LINK_STATS_RST_JTAG        12U
+#define DB_LINK_STATS_RST_EFUSE       13U
+#define DB_LINK_STATS_RST_PWR_GLITCH  14U
+#define DB_LINK_STATS_RST_CPU_LOCKUP  15U
 
 /** Values of the report's role byte. GND/AIR match DB_ESPNOW_ORIGIN_GND/_AIR on purpose. */
 #define DB_LINK_STATS_ROLE_GND         0U
@@ -201,7 +264,9 @@ typedef struct {
     uint8_t mac[DB_ESPNOW_MAC_ADDR_LEN];
     uint8_t espnow_unicast;
     uint8_t espnow_rate;
+    uint8_t reset_reason;       // esp_reset_reason() of this boot; constant once the unit is up
     uint32_t uptime_ms;
+    uint32_t min_free_heap;     // esp_get_minimum_free_heap_size(), sampled at emission
     db_link_stats_counters_t counters;
 } db_link_stats_report_t;
 
@@ -263,7 +328,7 @@ void db_link_stats_snapshot(const db_link_stats_counters_t *src, db_link_stats_c
  * @param report Report to serialise
  * @param out Output buffer
  * @param out_len Size of the output buffer
- * @return Number of bytes written (DB_LINK_STATS_LEN, 108), or 0 if out is too small or an
+ * @return Number of bytes written (DB_LINK_STATS_LEN, 113), or 0 if out is too small or an
  *         argument is NULL
  */
 size_t db_link_stats_pack(const db_link_stats_report_t *report, uint8_t *out, size_t out_len);

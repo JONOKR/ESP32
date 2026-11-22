@@ -26,6 +26,7 @@
 #include "db_espnow_link_stats.h"
 #include "globals.h"
 #include <esp_timer.h>
+#include <esp_system.h>
 #include "main.h"
 
 #ifndef MIN
@@ -130,7 +131,8 @@ uint16_t db_mav_create_fleet_list(uint8_t *buff, fmav_status_t *fmav_status) {
 
 /**
  * Builds a DroneBridge "link stats" message: a MAVLink TUNNEL (payload_type DB_ESPNOW_TUNNEL_LINK_STATS) carrying
- * this unit's ESP-NOW counters since boot (db_link_stats) in the version-1 format documented in
+ * this unit's ESP-NOW counters since boot (db_link_stats), plus the boot diagnostics appended on
+ * 2026-11-22 (reset reason and heap low-water mark), in the version-1 format documented in
  * db_espnow_link_stats.h.
  *
  * The unit identifies itself by its own MAC inside the payload, not by the MAVLink sysid, because several AIR units
@@ -155,6 +157,11 @@ uint16_t db_mav_create_link_stats(uint8_t *buff, fmav_status_t *fmav_status) {
     report.espnow_unicast = DB_PARAM_ESPNOW_UNICAST;
     report.espnow_rate = DB_PARAM_ESPNOW_RATE;
     report.uptime_ms = (uint32_t) (esp_timer_get_time() / 1000);
+    /* Boot diagnostics (2026-11-22, LINK-04). esp_reset_reason() is constant for the life of the
+     * boot, so re-reading it every 2 s costs nothing and saves caching boot state in this module.
+     * The heap low-water mark is a running minimum, so it is genuinely sampled here. */
+    report.reset_reason = (uint8_t) esp_reset_reason();
+    report.min_free_heap = esp_get_minimum_free_heap_size();
     db_link_stats_snapshot(&db_link_stats, &report.counters);
 
     fmav_tunnel_t tunnel;
