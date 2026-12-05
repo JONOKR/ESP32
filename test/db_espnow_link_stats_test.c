@@ -38,6 +38,16 @@ static const uint8_t MAC_A[6] = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60};
 static const uint8_t MAC_B[6] = {0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6};
 static const uint8_t MAC_BC[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
+/* The published offsets, checked at compile time as well as at run time: a wrong constant should
+ * break the build rather than only the run, because the build is what CI and a cross-compile do. */
+_Static_assert(DB_LINK_STATS_V1_LEN == 62U, "the version-1 acceptance floor must never move");
+_Static_assert(DB_LINK_STATS_DUP_OFFSET == 66U, "drop_duplicate and the table are at published offsets");
+_Static_assert(DB_LINK_STATS_DUP_ENTRY_LEN == 10U, "6 MAC + 4 count");
+_Static_assert(DB_LINK_STATS_RESET_OFFSET == 108U, "reset_reason follows a 4-slot table");
+_Static_assert(DB_LINK_STATS_BOOT_LEN == 5U, "reset_reason (1) + min_free_heap (4)");
+_Static_assert(DB_LINK_STATS_LEN == 113U, "what this firmware emits");
+_Static_assert(DB_LINK_STATS_LEN <= 128U, "a report must fit one MAVLink TUNNEL payload");
+
 /**
  * Reads a little-endian u32 at an offset, independently of the code under test.
  *
@@ -62,7 +72,9 @@ static db_link_stats_report_t sample_report(void) {
     memcpy(r.mac, MAC_A, 6);
     r.espnow_unicast = 2;
     r.espnow_rate = 1;
+    r.reset_reason = DB_LINK_STATS_RST_BROWNOUT;
     r.uptime_ms = 0x01020304U;
+    r.min_free_heap = 0x0A0B0C0DU;
     r.counters.sent_broadcast = 0x11111111U;
     r.counters.sent_addressed = 0x22222222U;
     r.counters.addressed_delivered = 0x33333333U;
@@ -91,9 +103,9 @@ static void test_pack_layout(void) {
     const db_link_stats_report_t r = sample_report();
     uint8_t out[128];
     memset(out, 0xEE, sizeof(out));
-    assert(db_link_stats_pack(&r, out, sizeof(out)) == 108U);
+    assert(db_link_stats_pack(&r, out, sizeof(out)) == 113U);
     assert(DB_LINK_STATS_V1_LEN == 62U);     // the acceptance floor never moves
-    assert(DB_LINK_STATS_LEN == 108U);       // what this firmware emits
+    assert(DB_LINK_STATS_LEN == 113U);       // what this firmware emits
     assert(out[0] == 1U);                       // version
     assert(out[1] == 2U);                       // role: beacon
     assert(memcmp(&out[2], MAC_A, 6) == 0);
@@ -122,7 +134,11 @@ static void test_pack_layout(void) {
     for (size_t i = 88; i < 108; i++) {         // slots 2 and 3 unclaimed: all zero
         assert(out[i] == 0U);
     }
-    assert(out[108] == 0xEE);                   // nothing written past the record
+    /* Appended 2026-11-22: boot diagnostics, immediately after the table. */
+    assert(DB_LINK_STATS_RESET_OFFSET == 108U);
+    assert(out[108] == DB_LINK_STATS_RST_BROWNOUT);
+    assert(le32(out, 109) == 0x0A0B0C0DU);
+    assert(out[113] == 0xEE);                   // nothing written past the record
 }
 
 /**
@@ -132,10 +148,10 @@ static void test_unpack_rules(void) {
     const db_link_stats_report_t r = sample_report();
     uint8_t buf[128];
     memset(buf, 0, sizeof(buf));
-    assert(db_link_stats_pack(&r, buf, sizeof(buf)) == 108U);
+    assert(db_link_stats_pack(&r, buf, sizeof(buf)) == 113U);
     db_link_stats_report_t back;
     memset(&back, 0, sizeof(back));
-    assert(db_link_stats_unpack(buf, 108U, &back));
+    assert(db_link_stats_unpack(buf, 113U, &back));
     assert(memcmp(&back, &r, sizeof(r)) == 0);       // the table round-trips
 
     /* A unit on firmware older than 2026-11-15 sends only the 62 version-1 bytes: still
@@ -173,17 +189,56 @@ static void test_unpack_rules(void) {
     assert(back.counters.dup_sources[1].duplicates == 7U);
     buf[67] = 4U;
 
-    // A later firmware appends fields: this reader must still accept it and ignore the rest.
-    buf[108] = 0x5A;
-    assert(db_link_stats_unpack(buf, 116U, &back));
+    /* Boot diagnostics (appended 2026-11-22). Firmware from before that date stops at 108 bytes,
+     * so both fields must read as zero -- and zero for reset_reason is ESP_RST_UNKNOWN, i.e. "could
+     * not determine", which is the truthful reading of a report that does not carry it. */
+    memset(&back, 0xFF, sizeof(back));
+    assert(db_link_stats_unpack(buf, 108U, &back));
+    assert(back.reset_reason == DB_LINK_STATS_RST_UNKNOWN);
+    assert(back.min_free_heap == 0U);
+
+    /* A partly-present min_free_heap zero-extends, because MAVLink v2 trims trailing ZERO bytes
+     * only: a byte that is absent was zero, so reading it as zero reconstructs the real value.
+     * This is the everyday case, not a corner - a healthy unit's heap low-water mark is a
+     * six-figure number whose top byte is 0x00, so the wire record is normally 112 bytes.
+     * min_free_heap here is 0x0A0B0C0D, laid down little-endian as 0D 0C 0B 0A at 109..112. */
+    memset(&back, 0xFF, sizeof(back));
+    assert(db_link_stats_unpack(buf, 109U, &back));     // reset_reason only
+    assert(back.reset_reason == DB_LINK_STATS_RST_BROWNOUT);
+    assert(back.min_free_heap == 0U);
+    memset(&back, 0xFF, sizeof(back));
+    assert(db_link_stats_unpack(buf, 110U, &back));     // + one byte
+    assert(back.min_free_heap == 0x0000000DU);
+    memset(&back, 0xFF, sizeof(back));
+    assert(db_link_stats_unpack(buf, 112U, &back));     // + three: the common real record
+    assert(back.min_free_heap == 0x000B0C0DU);
+    memset(&back, 0xFF, sizeof(back));
+    assert(db_link_stats_unpack(buf, 113U, &back));
+    assert(back.reset_reason == DB_LINK_STATS_RST_BROWNOUT);
+    assert(back.min_free_heap == 0x0A0B0C0DU);
+
+    /* The boot fields sit after a VARIABLE-length table, so the reader must follow
+     * dup_source_slots and never the constant 108. A unit emitting 5 slots puts reset_reason at
+     * 118, so the same 113 bytes must then yield nothing rather than a byte of table. */
+    buf[67] = 5U;
+    memset(&back, 0xFF, sizeof(back));
+    assert(db_link_stats_unpack(buf, 113U, &back));
+    assert(back.reset_reason == DB_LINK_STATS_RST_UNKNOWN);
+    assert(back.min_free_heap == 0U);
+    buf[67] = 4U;
+
+    // A later firmware appends fields beyond these: still accepted, and the rest ignored.
+    assert(db_link_stats_unpack(buf, 121U, &back));
     assert(back.counters.send_cb_late == 0xDEADBEEFU);
     assert(back.counters.drop_duplicate == 0xC0FFEE01U);
+    assert(back.reset_reason == DB_LINK_STATS_RST_BROWNOUT);
+    assert(back.min_free_heap == 0x0A0B0C0DU);
 
     assert(!db_link_stats_unpack(buf, 61U, &back));     // truncated
     buf[0] = 2U;
-    assert(!db_link_stats_unpack(buf, 108U, &back));    // unknown version
+    assert(!db_link_stats_unpack(buf, 113U, &back));    // unknown version
     buf[0] = 1U;
-    assert(db_link_stats_pack(&r, buf, 107U) == 0U);     // output too small
+    assert(db_link_stats_pack(&r, buf, 112U) == 0U);     // output too small
     assert(db_link_stats_pack(NULL, buf, sizeof(buf)) == 0U);
 }
 
@@ -202,7 +257,7 @@ static void test_fits_tunnel_and_packet(void) {
     fmav_status_t st;
     memset(&st, 0, sizeof(st));
     const uint16_t len = fmav_msg_tunnel_encode_to_frame_buf(frame, 1, 68, &t, &st);
-    assert(len <= 125U);    // 10 header + 5 fixed TUNNEL fields + 108 + 2 CRC (trailing zeros may shorten it)
+    assert(len <= 130U);    // 10 header + 5 fixed TUNNEL fields + 113 + 2 CRC (trailing zeros may shorten it)
     assert(DB_LINK_STATS_LEN <= 128U);
     assert(len <= 215U);
 }

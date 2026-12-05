@@ -175,6 +175,9 @@ size_t db_link_stats_pack(const db_link_stats_report_t *report, uint8_t *out, si
         memcpy(e, c->dup_sources[i].mac, DB_ESPNOW_MAC_ADDR_LEN);
         db_link_stats_put_u32(&e[6], c->dup_sources[i].duplicates);
     }
+    /* Boot diagnostics, appended 2026-11-22 after the table, so the table's end is their offset. */
+    out[DB_LINK_STATS_RESET_OFFSET] = report->reset_reason;
+    db_link_stats_put_u32(&out[DB_LINK_STATS_RESET_OFFSET + 1U], report->min_free_heap);
     return DB_LINK_STATS_LEN;
 }
 
@@ -230,6 +233,33 @@ bool db_link_stats_unpack(const uint8_t *in, size_t in_len, db_link_stats_report
             const uint8_t *e = &in[DB_LINK_STATS_DUP_OFFSET + 2U + i * DB_LINK_STATS_DUP_ENTRY_LEN];
             memcpy(c->dup_sources[i].mac, e, DB_ESPNOW_MAC_ADDR_LEN);
             c->dup_sources[i].duplicates = db_link_stats_get_u32(&e[6]);
+        }
+    }
+    /* Boot diagnostics, appended 2026-11-22 AFTER the variable-length table, so their offset follows
+     * from the slot count THIS RECORD declared. Deliberately the raw byte and not the `slots` value
+     * clamped above: the sender laid its bytes out using its own count, so clamping to our table
+     * size would read the wrong offset from a unit with a bigger one. Using
+     * DB_LINK_STATS_RESET_OFFSET here would be the same bug - that constant is only where *this*
+     * firmware puts them. A record from older firmware stops before both fields and they read as
+     * zero, which for reset_reason is ESP_RST_UNKNOWN: an honest answer rather than a wrong one. */
+    report->reset_reason = 0U;
+    report->min_free_heap = 0U;
+    if (in_len >= DB_LINK_STATS_DUP_OFFSET + 2U) {
+        const size_t boot_off = (size_t) DB_LINK_STATS_DUP_OFFSET + 2U +
+                                (size_t) in[DB_LINK_STATS_DUP_OFFSET + 1U] * DB_LINK_STATS_DUP_ENTRY_LEN;
+        if (boot_off < in_len) {
+            report->reset_reason = in[boot_off];
+            /* min_free_heap byte by byte, absent bytes read as zero per the append-only rule. That
+             * is the EVERYDAY case here, not an edge case: MAVLink v2 trims trailing zero bytes,
+             * and a healthy unit's heap low-water mark is a six-figure number whose top byte is
+             * zero - so the record actually on the wire is 112 bytes, not 113. Reading the u32
+             * all-or-nothing would report 0 almost every time and the field would look dead. */
+            for (size_t i = 0; i < 4U; i++) {
+                const size_t k = boot_off + 1U + i;
+                if (k < in_len) {
+                    report->min_free_heap |= (uint32_t) in[k] << (8U * i);
+                }
+            }
         }
     }
     return true;
