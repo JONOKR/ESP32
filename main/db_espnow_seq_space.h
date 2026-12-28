@@ -210,26 +210,6 @@ db_espnow_seq_rx_result_t db_espnow_seq_rx_update(db_espnow_seq_rx_t *rx, uint32
 void db_espnow_seq_rx_reset(db_espnow_seq_rx_t *rx);
 
 /**
- * Account one received sequence number against one entry of an array of spaces.
- *
- * The GND's side of db_espnow_seq_rx_update(): the spaces live in a GND-local array while the
- * loss total lives in the transmitted peer-list entry, so the two are passed separately. The
- * index is the one update_peer_list() returned, including its -1 error value, and an index
- * outside the array is ignored rather than trusted - the peer list and this array must agree in
- * length, and if they ever stop agreeing the failure should be "no accounting" and not a write
- * past the array.
- *
- * @param spaces Array of per-peer spaces
- * @param space_count Number of entries in spaces
- * @param index Peer slot, as returned by update_peer_list() (negative = no peer)
- * @param seq Sequence number just received from that peer
- * @param lost_total That peer's saturating 16-bit loss total
- * @return What the number meant; DB_ESPNOW_SEQ_RX_FIRST for an ignored index
- */
-db_espnow_seq_rx_result_t db_espnow_seq_rx_update_peer(db_espnow_seq_rx_t *spaces, uint8_t space_count,
-                                                      int16_t index, uint32_t seq, uint16_t *lost_total);
-
-/**
  * Decide whether a received packet is new, and account it if it is. THE DE-DUPLICATION RULE.
  *
  * This is db_espnow_seq_rx_update() with the one case it used to wave through turned into a
@@ -301,9 +281,10 @@ db_espnow_seq_rx_result_t db_espnow_seq_rx_accept(db_espnow_seq_rx_t *rx, uint32
 /**
  * db_espnow_seq_rx_accept() over one entry of an array of spaces, for the GND's per-peer spaces.
  *
- * Index handling is db_espnow_seq_rx_update_peer()'s: the index is the one update_peer_list()
- * returned including its negative error value, and an index outside the array is ignored rather
- * than trusted. An ignored index returns DB_ESPNOW_SEQ_RX_FIRST, i.e. "no accounting, do not
+ * The index is the one update_peer_list() returned, including its negative error value, and an
+ * index outside the array is ignored rather than trusted - the peer list and this array must
+ * agree in length, and if they ever stop agreeing the failure should be "no accounting" and not
+ * a write past the array. An ignored index returns DB_ESPNOW_SEQ_RX_FIRST, i.e. "no accounting, do not
  * drop" - failing open is right here, because failing closed would silently stop forwarding a
  * peer's traffic if the two arrays ever stopped agreeing in length.
  *

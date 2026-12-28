@@ -29,10 +29,18 @@
  * bits, so past 65 536 packets from one peer every packet counted a fresh huge "gap", and the
  * += was 16-bit, so the total wrapped silently instead of pinning at "losing everything".
  *
- * The GND now runs the AIR side's rule (db_espnow_seq_rx_update) over a GND-local array of spaces
- * indexed exactly as update_peer_list() indexes the peer list, while the reported total stays in
- * the peer-list entry that goes on air. These tests drive that array the way
- * db_espnow_count_downlink_loss() does.
+ * The GND now runs the AIR side's rule over a GND-local array of spaces indexed exactly as
+ * update_peer_list() indexes the peer list, while the reported total stays in the peer-list entry
+ * that goes on air. These tests drive that array the way db_espnow_count_downlink_loss() does.
+ *
+ * MOVED TO db_espnow_seq_rx_accept_peer() ON 2026-12-08 (LINK-07). They were written on
+ * 2026-11-14 against db_espnow_seq_rx_update_peer(); de-duplication went in the next day and
+ * moved the GND's call site to _accept_peer(), leaving these tests - and only these tests -
+ * driving a wrapper the firmware no longer called. So the loss accounting pinned here was no
+ * longer the accounting the GND performs, which is the point of pinning it. _update_peer() is
+ * now deleted; the bounds cases below moved across with the rest, the guards being identical.
+ * One expectation genuinely changed and is marked where it appears: a repeat of the current
+ * number is a dropped duplicate now, not a backward step that clears the total.
  */
 
 #undef NDEBUG
@@ -92,8 +100,13 @@ static int16_t gnd_add_peer(gnd_t *g) {
  * @return What the number meant
  */
 static db_espnow_seq_rx_result_t gnd_receive(gnd_t *g, int16_t index, uint32_t seq) {
-    const db_espnow_seq_rx_result_t r = db_espnow_seq_rx_update_peer(
+    const db_espnow_seq_rx_result_t r = db_espnow_seq_rx_accept_peer(
             g->spaces, DB_ESPNOW_SEQ_PEER_SPACES, index, seq, &g->wire[index].gnd_rx_lost_packets);
+    if (db_espnow_seq_rx_is_duplicate(r)) {
+        /* As db_espnow_count_downlink_loss() does: it returns before writing the wire field, so a
+         * dropped duplicate leaves last_seq_num reading the last packet actually forwarded. */
+        return r;
+    }
     g->wire[index].last_seq_num = (uint16_t) seq;
     return r;
 }
@@ -143,9 +156,13 @@ static void test_gap_backward_saturate(void) {
     assert(gnd_receive(&g, p, 9U) == DB_ESPNOW_SEQ_RX_FORWARD && g.wire[p].gnd_rx_lost_packets == 2U);
     assert(gnd_receive(&g, p, 12U) == DB_ESPNOW_SEQ_RX_FORWARD && g.wire[p].gnd_rx_lost_packets == 4U);
 
-    // the same number twice, and a sender reboot: clear and carry on - the link stays usable
-    assert(gnd_receive(&g, p, 12U) == DB_ESPNOW_SEQ_RX_BACKWARD && g.wire[p].gnd_rx_lost_packets == 0U);
-    assert(gnd_receive(&g, p, 100U) == DB_ESPNOW_SEQ_RX_FORWARD && g.wire[p].gnd_rx_lost_packets == 87U);
+    /* The same number twice is the MAC-retry case and is DROPPED, with the total left alone -
+     * before de-duplication (2026-11-15) it was a backward step that cleared the total, which is
+     * why the two assertions after it changed with the rule rather than with the arithmetic:
+     * the 4 already counted survives the duplicate, so the gap to 100 adds to 4 and not to 0. */
+    assert(gnd_receive(&g, p, 12U) == DB_ESPNOW_SEQ_RX_DUPLICATE && g.wire[p].gnd_rx_lost_packets == 4U);
+    assert(gnd_receive(&g, p, 100U) == DB_ESPNOW_SEQ_RX_FORWARD && g.wire[p].gnd_rx_lost_packets == 91U);
+    // a sender reboot is still accepted and still clears the total - the link stays usable
     assert(gnd_receive(&g, p, 0U) == DB_ESPNOW_SEQ_RX_BACKWARD && g.wire[p].gnd_rx_lost_packets == 0U);
     assert(gnd_receive(&g, p, 1U) == DB_ESPNOW_SEQ_RX_FORWARD && g.wire[p].gnd_rx_lost_packets == 0U);
 
@@ -203,20 +220,23 @@ static void test_bad_index(void) {
     gnd_init(&g);
     uint16_t lost = 7U;
     // -1 is update_peer_list()'s "no peer" (list full or not initialised)
-    assert(db_espnow_seq_rx_update_peer(g.spaces, DB_ESPNOW_SEQ_PEER_SPACES, -1, 500U, &lost) ==
+    assert(db_espnow_seq_rx_accept_peer(g.spaces, DB_ESPNOW_SEQ_PEER_SPACES, -1, 500U, &lost) ==
            DB_ESPNOW_SEQ_RX_FIRST);
     assert(lost == 7U);
     // and an index past the array is refused rather than trusted
-    assert(db_espnow_seq_rx_update_peer(g.spaces, DB_ESPNOW_SEQ_PEER_SPACES, DB_ESPNOW_SEQ_PEER_SPACES, 500U,
+    assert(db_espnow_seq_rx_accept_peer(g.spaces, DB_ESPNOW_SEQ_PEER_SPACES, DB_ESPNOW_SEQ_PEER_SPACES, 500U,
                                         &lost) == DB_ESPNOW_SEQ_RX_FIRST);
     assert(lost == 7U);
-    assert(db_espnow_seq_rx_update_peer(NULL, DB_ESPNOW_SEQ_PEER_SPACES, 0, 500U, &lost) ==
+    assert(db_espnow_seq_rx_accept_peer(NULL, DB_ESPNOW_SEQ_PEER_SPACES, 0, 500U, &lost) ==
            DB_ESPNOW_SEQ_RX_FIRST);
     assert(lost == 7U);
+    /* FIRST for a refused index, not a drop: failing open is deliberate, because failing closed
+     * would stop forwarding a peer's traffic outright if the peer list and this array ever
+     * stopped agreeing in length. */
     // a valid index does account
-    assert(db_espnow_seq_rx_update_peer(g.spaces, DB_ESPNOW_SEQ_PEER_SPACES, 0, 500U, &lost) ==
+    assert(db_espnow_seq_rx_accept_peer(g.spaces, DB_ESPNOW_SEQ_PEER_SPACES, 0, 500U, &lost) ==
            DB_ESPNOW_SEQ_RX_FIRST);
-    assert(db_espnow_seq_rx_update_peer(g.spaces, DB_ESPNOW_SEQ_PEER_SPACES, 0, 503U, &lost) ==
+    assert(db_espnow_seq_rx_accept_peer(g.spaces, DB_ESPNOW_SEQ_PEER_SPACES, 0, 503U, &lost) ==
            DB_ESPNOW_SEQ_RX_FORWARD);
     assert(lost == 9U);     // 7 it already had, plus the two missing
 }
