@@ -101,7 +101,7 @@ static int16_t gnd_add_peer(gnd_t *g) {
  */
 static db_espnow_seq_rx_result_t gnd_receive(gnd_t *g, int16_t index, uint32_t seq) {
     const db_espnow_seq_rx_result_t r = db_espnow_seq_rx_accept_peer(
-            g->spaces, DB_ESPNOW_SEQ_PEER_SPACES, index, seq, &g->wire[index].gnd_rx_lost_packets);
+            g->spaces, DB_ESPNOW_SEQ_PEER_SPACES, index, seq, 0U, &g->wire[index].gnd_rx_lost_packets);
     if (db_espnow_seq_rx_is_duplicate(r)) {
         /* As db_espnow_count_downlink_loss() does: it returns before writing the wire field, so a
          * dropped duplicate leaves last_seq_num reading the last packet actually forwarded. */
@@ -220,23 +220,23 @@ static void test_bad_index(void) {
     gnd_init(&g);
     uint16_t lost = 7U;
     // -1 is update_peer_list()'s "no peer" (list full or not initialised)
-    assert(db_espnow_seq_rx_accept_peer(g.spaces, DB_ESPNOW_SEQ_PEER_SPACES, -1, 500U, &lost) ==
+    assert(db_espnow_seq_rx_accept_peer(g.spaces, DB_ESPNOW_SEQ_PEER_SPACES, -1, 500U, 0U, &lost) ==
            DB_ESPNOW_SEQ_RX_FIRST);
     assert(lost == 7U);
     // and an index past the array is refused rather than trusted
-    assert(db_espnow_seq_rx_accept_peer(g.spaces, DB_ESPNOW_SEQ_PEER_SPACES, DB_ESPNOW_SEQ_PEER_SPACES, 500U,
+    assert(db_espnow_seq_rx_accept_peer(g.spaces, DB_ESPNOW_SEQ_PEER_SPACES, DB_ESPNOW_SEQ_PEER_SPACES, 500U, 0U,
                                         &lost) == DB_ESPNOW_SEQ_RX_FIRST);
     assert(lost == 7U);
-    assert(db_espnow_seq_rx_accept_peer(NULL, DB_ESPNOW_SEQ_PEER_SPACES, 0, 500U, &lost) ==
+    assert(db_espnow_seq_rx_accept_peer(NULL, DB_ESPNOW_SEQ_PEER_SPACES, 0, 500U, 0U, &lost) ==
            DB_ESPNOW_SEQ_RX_FIRST);
     assert(lost == 7U);
     /* FIRST for a refused index, not a drop: failing open is deliberate, because failing closed
      * would stop forwarding a peer's traffic outright if the peer list and this array ever
      * stopped agreeing in length. */
     // a valid index does account
-    assert(db_espnow_seq_rx_accept_peer(g.spaces, DB_ESPNOW_SEQ_PEER_SPACES, 0, 500U, &lost) ==
+    assert(db_espnow_seq_rx_accept_peer(g.spaces, DB_ESPNOW_SEQ_PEER_SPACES, 0, 500U, 0U, &lost) ==
            DB_ESPNOW_SEQ_RX_FIRST);
-    assert(db_espnow_seq_rx_accept_peer(g.spaces, DB_ESPNOW_SEQ_PEER_SPACES, 0, 503U, &lost) ==
+    assert(db_espnow_seq_rx_accept_peer(g.spaces, DB_ESPNOW_SEQ_PEER_SPACES, 0, 503U, 0U, &lost) ==
            DB_ESPNOW_SEQ_RX_FORWARD);
     assert(lost == 9U);     // 7 it already had, plus the two missing
 }

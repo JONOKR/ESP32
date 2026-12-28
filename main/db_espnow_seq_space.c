@@ -123,6 +123,7 @@ void db_espnow_seq_rx_reset(db_espnow_seq_rx_t *rx) {
     rx->last_seq = 0;
     rx->dup_run = 0;
     rx->last_dup_seq = 0;
+    rx->last_new_ms = 0;
 }
 
 /**
@@ -130,16 +131,19 @@ void db_espnow_seq_rx_reset(db_espnow_seq_rx_t *rx) {
  *
  * @param rx Space state
  * @param seq Received sequence number
+ * @param now_ms Current time in milliseconds; may wrap
  * @param lost_total Loss total to update; untouched for a duplicate
  * @return What the number meant
  */
-db_espnow_seq_rx_result_t db_espnow_seq_rx_accept(db_espnow_seq_rx_t *rx, const uint32_t seq, uint16_t *lost_total) {
+db_espnow_seq_rx_result_t db_espnow_seq_rx_accept(db_espnow_seq_rx_t *rx, const uint32_t seq, const uint32_t now_ms,
+                                                  uint16_t *lost_total) {
     if (rx == NULL || lost_total == NULL) {
         /* Nothing to compare against: the same "could not account" answer db_espnow_seq_rx_update
          * gives, and deliberately not a drop - a missing space must not stop forwarding data. */
         return DB_ESPNOW_SEQ_RX_FIRST;
     }
-    if (rx->initialised && seq <= rx->last_seq && (rx->last_seq - seq) <= DB_ESPNOW_SEQ_DUP_WINDOW) {
+    if (rx->initialised && seq <= rx->last_seq && (rx->last_seq - seq) <= DB_ESPNOW_SEQ_DUP_WINDOW &&
+        (now_ms - rx->last_new_ms) <= DB_ESPNOW_SEQ_RETRY_MAX_MS) {
         /* Duplicate candidate: extend the ascending run if this is exactly one above the previous
          * duplicate, else start a new run. A same-number retry storm never ascends. */
         if (rx->dup_run > 0U && seq == rx->last_dup_seq + 1U) {
@@ -160,6 +164,7 @@ db_espnow_seq_rx_result_t db_espnow_seq_rx_accept(db_espnow_seq_rx_t *rx, const 
     }
     rx->dup_run = 0U;
     rx->last_dup_seq = 0U;
+    rx->last_new_ms = now_ms;
     return db_espnow_seq_rx_update(rx, seq, lost_total);
 }
 
@@ -170,14 +175,15 @@ db_espnow_seq_rx_result_t db_espnow_seq_rx_accept(db_espnow_seq_rx_t *rx, const 
  * @param space_count Entries in spaces
  * @param index Peer slot (negative = no peer)
  * @param seq Received sequence number
+ * @param now_ms Current time in milliseconds; may wrap
  * @param lost_total That peer's loss total
  * @return What the number meant
  */
 db_espnow_seq_rx_result_t db_espnow_seq_rx_accept_peer(db_espnow_seq_rx_t *spaces, const uint8_t space_count,
                                                       const int16_t index, const uint32_t seq,
-                                                      uint16_t *lost_total) {
+                                                      const uint32_t now_ms, uint16_t *lost_total) {
     if (spaces == NULL || index < 0 || (uint16_t) index >= (uint16_t) space_count) {
         return DB_ESPNOW_SEQ_RX_FIRST;
     }
-    return db_espnow_seq_rx_accept(&spaces[index], seq, lost_total);
+    return db_espnow_seq_rx_accept(&spaces[index], seq, now_ms, lost_total);
 }

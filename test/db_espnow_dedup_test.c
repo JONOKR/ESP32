@@ -43,6 +43,10 @@
 #include "db_espnow_link_stats.h"
 #include "db_espnow_seq_space.h"
 
+/* Time of the packets the helpers below feed in. Fixed unless a test moves it, so every other test
+ * sees packets close together, as retries are. */
+static uint32_t now_ms = 0U;
+
 /** What the receive path did with one packet. */
 typedef struct {
     bool forwarded;                     // false means it never reached db_uart_write_queue
@@ -59,7 +63,7 @@ typedef struct {
  */
 static rx_outcome_t rx_packet(db_espnow_seq_rx_t *space, uint16_t *lost_total, const uint32_t seq) {
     rx_outcome_t out;
-    out.result = db_espnow_seq_rx_accept(space, seq, lost_total);
+    out.result = db_espnow_seq_rx_accept(space, seq, now_ms, lost_total);
     if (db_espnow_seq_rx_is_duplicate(out.result)) {
         db_link_stats_inc(&db_link_stats.drop_duplicate);
         out.forwarded = false;
@@ -81,7 +85,7 @@ static rx_outcome_t rx_packet(db_espnow_seq_rx_t *space, uint16_t *lost_total, c
 static rx_outcome_t gnd_rx_packet(db_espnow_seq_rx_t *spaces, const int16_t index, uint16_t *lost_total,
                                   const uint32_t seq) {
     rx_outcome_t out;
-    out.result = db_espnow_seq_rx_accept_peer(spaces, DB_ESPNOW_SEQ_PEER_SPACES, index, seq, lost_total);
+    out.result = db_espnow_seq_rx_accept_peer(spaces, DB_ESPNOW_SEQ_PEER_SPACES, index, seq, now_ms, lost_total);
     if (db_espnow_seq_rx_is_duplicate(out.result)) {
         db_link_stats_inc(&db_link_stats.drop_duplicate);
         out.forwarded = false;
@@ -271,6 +275,45 @@ static void test_reboot_inside_window_resyncs(void) {
 }
 
 /**
+ * LINK-17: the first commands after a GND restart must get through. The restarted sender was silent
+ * while it booted, so its first number is accepted although it is inside the window.
+ */
+static void test_restart_after_silence_drops_nothing(void) {
+    for (uint32_t last = 0U; last <= DB_ESPNOW_SEQ_DUP_WINDOW + 1U; last++) {
+        reset_counters();
+        db_espnow_seq_rx_t rx = {0};
+        uint16_t lost = 0;
+        now_ms = UINT32_MAX - 100U;                             // the clock wraps during the silence
+        assert(rx_packet(&rx, &lost, last).forwarded);
+        now_ms += DB_ESPNOW_SEQ_RETRY_MAX_MS + 1U;
+        const rx_outcome_t first = rx_packet(&rx, &lost, 0U);
+        assert(first.forwarded && first.result == DB_ESPNOW_SEQ_RX_BACKWARD);
+        assert(!rx_packet(&rx, &lost, 0U).forwarded);           // its own retry is still a duplicate
+        assert(rx_packet(&rx, &lost, 1U).forwarded);
+        assert(rx_packet(&rx, &lost, 2U).forwarded);
+        assert(db_link_stats.drop_duplicate == 1U && lost == 0U);
+    }
+    now_ms = 0U;
+}
+
+/**
+ * Up to DB_ESPNOW_SEQ_RETRY_MAX_MS after the last new packet a repeat is still a retry, and a dropped
+ * repeat does not extend that time.
+ */
+static void test_late_retry_is_still_dropped(void) {
+    reset_counters();
+    db_espnow_seq_rx_t rx = {0};
+    uint16_t lost = 0;
+    now_ms = 1000U;
+    assert(rx_packet(&rx, &lost, 7U).forwarded);
+    now_ms += DB_ESPNOW_SEQ_RETRY_MAX_MS;
+    assert(!rx_packet(&rx, &lost, 7U).forwarded);
+    now_ms += 1U;
+    assert(rx_packet(&rx, &lost, 7U).forwarded);
+    now_ms = 0U;
+}
+
+/**
  * A MAC retry storm repeats the SAME number: it never ascends, so it is always a duplicate no
  * matter how many times it repeats and never triggers a resync.
  */
@@ -317,9 +360,9 @@ static void test_nonduplicate_clears_run(void) {
 static void test_reset_clears_run_state(void) {
     db_espnow_seq_rx_t rx = {0};
     uint16_t lost = 0;
-    assert(db_espnow_seq_rx_accept(&rx, 50U, &lost) == DB_ESPNOW_SEQ_RX_FIRST);
-    assert(db_espnow_seq_rx_accept(&rx, 49U, &lost) == DB_ESPNOW_SEQ_RX_DUPLICATE);
-    assert(db_espnow_seq_rx_accept(&rx, 50U, &lost) == DB_ESPNOW_SEQ_RX_DUPLICATE);
+    assert(db_espnow_seq_rx_accept(&rx, 50U, now_ms, &lost) == DB_ESPNOW_SEQ_RX_FIRST);
+    assert(db_espnow_seq_rx_accept(&rx, 49U, now_ms, &lost) == DB_ESPNOW_SEQ_RX_DUPLICATE);
+    assert(db_espnow_seq_rx_accept(&rx, 50U, now_ms, &lost) == DB_ESPNOW_SEQ_RX_DUPLICATE);
     assert(rx.dup_run != 0U);
     db_espnow_seq_rx_reset(&rx);
     assert(!rx.initialised && rx.last_seq == 0U && rx.dup_run == 0U && rx.last_dup_seq == 0U);
@@ -444,13 +487,13 @@ static void test_fails_open(void) {
     db_espnow_seq_rx_t spaces[DB_ESPNOW_SEQ_PEER_SPACES];
     memset(spaces, 0, sizeof(spaces));
 
-    assert(db_espnow_seq_rx_accept(NULL, 5U, &lost) == DB_ESPNOW_SEQ_RX_FIRST);
-    assert(db_espnow_seq_rx_accept(&rx, 5U, NULL) == DB_ESPNOW_SEQ_RX_FIRST);
-    assert(!db_espnow_seq_rx_is_duplicate(db_espnow_seq_rx_accept(NULL, 5U, &lost)));
+    assert(db_espnow_seq_rx_accept(NULL, 5U, now_ms, &lost) == DB_ESPNOW_SEQ_RX_FIRST);
+    assert(db_espnow_seq_rx_accept(&rx, 5U, now_ms, NULL) == DB_ESPNOW_SEQ_RX_FIRST);
+    assert(!db_espnow_seq_rx_is_duplicate(db_espnow_seq_rx_accept(NULL, 5U, now_ms, &lost)));
 
     assert(gnd_rx_packet(spaces, -1, &lost, 5U).forwarded);
     assert(gnd_rx_packet(spaces, DB_ESPNOW_SEQ_PEER_SPACES, &lost, 5U).forwarded);
-    assert(db_espnow_seq_rx_accept_peer(NULL, DB_ESPNOW_SEQ_PEER_SPACES, 0, 5U, &lost) ==
+    assert(db_espnow_seq_rx_accept_peer(NULL, DB_ESPNOW_SEQ_PEER_SPACES, 0, 5U, now_ms, &lost) ==
            DB_ESPNOW_SEQ_RX_FIRST);
     assert(db_link_stats.drop_duplicate == 0U);
 
@@ -475,6 +518,8 @@ int main(void) {
     test_older_repeat_within_window_dropped();
     test_far_lower_is_reboot_and_accepted();
     test_reboot_inside_window_resyncs();
+    test_restart_after_silence_drops_nothing();
+    test_late_retry_is_still_dropped();
     test_same_number_repeats_never_resync();
     test_nonduplicate_clears_run();
     test_reset_clears_run_state();

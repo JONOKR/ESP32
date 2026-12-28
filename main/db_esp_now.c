@@ -631,9 +631,10 @@ static bool db_espnow_count_uplink_loss(const uint32_t seq_num, const bool addre
     db_espnow_seq_rx_t *space = addressed ? &db_esp_signal_quality.air_seq_rx_addressed
                                           : &db_esp_signal_quality.air_seq_rx_broadcast;
     const db_espnow_seq_rx_result_t result =
-            db_espnow_seq_rx_accept(space, seq_num, &db_esp_signal_quality.air_rx_packets_lost);
+            db_espnow_seq_rx_accept(space, seq_num, (uint32_t) (esp_timer_get_time() / 1000),
+                                    &db_esp_signal_quality.air_rx_packets_lost);
     if (result == DB_ESPNOW_SEQ_RX_BACKWARD) {
-        /* Far below the last number seen: the GND rebooted and restarted at 0. Resynchronise and
+        /* Far below the last number seen, or a seen one after a silence: the GND rebooted. Resynchronise and
          * keep the link usable rather than discard a packet that decrypted correctly - a sender
          * restart must never deafen this unit. A *small* backward step is the duplicate case
          * below, and is no longer let through. */
@@ -701,7 +702,8 @@ static bool db_espnow_count_downlink_loss(const int16_t peer_index, const uint32
      * compiler warns about and which these cores would have to fix up at every access. */
     uint16_t lost_total = peer->gnd_rx_lost_packets;
     const db_espnow_seq_rx_result_t result = db_espnow_seq_rx_accept_peer(
-            db_espnow_gnd_peer_seq, DB_ESPNOW_SEQ_PEER_SPACES, peer_index, seq_num, &lost_total);
+            db_espnow_gnd_peer_seq, DB_ESPNOW_SEQ_PEER_SPACES, peer_index, seq_num,
+            (uint32_t) (esp_timer_get_time() / 1000), &lost_total);
     peer->gnd_rx_lost_packets = lost_total;
     if (db_espnow_seq_rx_is_duplicate(result)) {
         /* UNTIL 2026-11-15 THIS WAS "accept packet anyway for now to make for a more robust

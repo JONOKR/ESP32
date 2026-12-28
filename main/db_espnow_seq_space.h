@@ -125,6 +125,7 @@ typedef struct {
     uint8_t dup_run;        // length of the current ascending run of duplicate classifications (0 = none)
     uint32_t last_seq;      // last sequence number seen in this space
     uint32_t last_dup_seq;  // the sequence number of the previous duplicate classification (valid if dup_run > 0)
+    uint32_t last_new_ms;   // when the last accepted packet arrived (valid once initialised)
 } db_espnow_seq_rx_t;
 
 /* How many consecutive duplicate classifications, each exactly one above the previous, make a
@@ -176,6 +177,18 @@ typedef enum {
  * (DB_ESPNOW_SEQ_RESTART_RUN), so the window no longer sets the cost of a reboot. */
 #define DB_ESPNOW_SEQ_DUP_WINDOW 32U
 
+/* How long after the last accepted packet a repeat can still be a MAC-layer retry.
+ *
+ * A retry follows its original within milliseconds: the transmit path is single-flight and gives
+ * up on a frame after the send-callback timeout. A sender that restarted has been silent for its
+ * whole boot, so a number that looks already seen, arriving after a longer silence than this, is
+ * the restarted sender's new counter. Without this rule the first DB_ESPNOW_SEQ_RESTART_RUN - 1
+ * commands after a GND restart were dropped here while the GND counted them as delivered
+ * (LINK-17, measured 2026-12-28).
+ *
+ * The run rule stays for a restart whose silence was hidden, e.g. behind a stalled receiver. */
+#define DB_ESPNOW_SEQ_RETRY_MAX_MS 500U
+
 /**
  * Account one received sequence number against a space and a saturating 16-bit loss total.
  *
@@ -224,6 +237,9 @@ void db_espnow_seq_rx_reset(db_espnow_seq_rx_t *rx);
  *                                   again before N+1 has been sent.
  *   - last - seq <= window       -> DB_ESPNOW_SEQ_RX_DUPLICATE, DROPPED: a repeat of an older
  *                                   frame, or a reorder. See DB_ESPNOW_SEQ_DUP_WINDOW.
+ *   - either of those two, but more than DB_ESPNOW_SEQ_RETRY_MAX_MS after the last accepted
+ *     packet                     -> DB_ESPNOW_SEQ_RX_BACKWARD, ACCEPTED: too late to be a retry,
+ *                                   so the sender restarted.
  *   - seq further below last     -> DB_ESPNOW_SEQ_RX_BACKWARD, ACCEPTED and resynchronised, the
  *                                   loss total cleared: the sender rebooted and restarted its
  *                                   counter, exactly as before. Also covers the 32-bit wrap.
@@ -237,9 +253,11 @@ void db_espnow_seq_rx_reset(db_espnow_seq_rx_t *rx);
  * what a replay looks like, and the firmware now acts on that instead of only logging
  * "packet may be part of a replay attack" and forwarding it. A genuine restart is still
  * accepted, so the receiver can never be deafened by a sender that reboots - the deliberate
- * trade this rule keeps from the old code.
+ * trade this rule keeps from the old code. The same trade applies to the time rule: a recorded
+ * packet replayed after a silence is accepted, as one from further back always was. This rule
+ * stops retries, it is not replay protection.
  *
- * REBOOT INSIDE THE WINDOW. A sender that restarts while this space's `last_seq` is still within
+ * REBOOT INSIDE THE WINDOW, WITHOUT A VISIBLE SILENCE. A sender that restarts while this space's `last_seq` is still within
  * DB_ESPNOW_SEQ_DUP_WINDOW of its new numbers restarts INSIDE the duplicate window. Its frames
  * would look like duplicates, so the rule distinguishes the two shapes: a MAC retry is an
  * isolated repeat (seq == last_seq, and a retry storm repeats the SAME number), a restart is an
@@ -271,12 +289,14 @@ void db_espnow_seq_rx_reset(db_espnow_seq_rx_t *rx);
  *
  * @param rx Space state
  * @param seq Sequence number just received in this space
+ * @param now_ms Current time in milliseconds; may wrap
  * @param lost_total Loss total to update (shared between spaces by the caller); untouched for a
  *                   duplicate
  * @return What the number meant. The caller MUST drop the packet on
  *         DB_ESPNOW_SEQ_RX_DUPLICATE and may forward it on every other value.
  */
-db_espnow_seq_rx_result_t db_espnow_seq_rx_accept(db_espnow_seq_rx_t *rx, uint32_t seq, uint16_t *lost_total);
+db_espnow_seq_rx_result_t db_espnow_seq_rx_accept(db_espnow_seq_rx_t *rx, uint32_t seq, uint32_t now_ms,
+                                                  uint16_t *lost_total);
 
 /**
  * db_espnow_seq_rx_accept() over one entry of an array of spaces, for the GND's per-peer spaces.
@@ -292,11 +312,13 @@ db_espnow_seq_rx_result_t db_espnow_seq_rx_accept(db_espnow_seq_rx_t *rx, uint32
  * @param space_count Number of entries in spaces
  * @param index Peer slot, as returned by update_peer_list() (negative = no peer)
  * @param seq Sequence number just received from that peer
+ * @param now_ms Current time in milliseconds; may wrap
  * @param lost_total That peer's saturating 16-bit loss total
  * @return What the number meant; DB_ESPNOW_SEQ_RX_FIRST for an ignored index
  */
 db_espnow_seq_rx_result_t db_espnow_seq_rx_accept_peer(db_espnow_seq_rx_t *spaces, uint8_t space_count,
-                                                      int16_t index, uint32_t seq, uint16_t *lost_total);
+                                                      int16_t index, uint32_t seq, uint32_t now_ms,
+                                                      uint16_t *lost_total);
 
 /**
  * Whether a classification means "do not forward this packet".
